@@ -483,17 +483,19 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
             });
         }
 
-        if let Some((bid_slot, bid_parent_root)) = bid_fields {
-            // SIP-94 §4: the beacon node verifies the block signature against `proposer_index`.
-            let duty_validator_index = u64::from(value.duty.validator_index);
-            if header.proposer_index != duty_validator_index {
-                return Err(DataValidationError::BlockProposerIndexMismatch {
-                    expected: duty_validator_index,
-                    got: header.proposer_index,
-                });
-            }
+        // SIP-94 §4: every operator signs the block root with the duty validator's key and the
+        // beacon node verifies it against `proposer_index`, so a foreign index must fail
+        // consensus here rather than lose the slot at publication. Gloas-only, like go-ssv.
+        let duty_validator_index = u64::from(value.duty.validator_index);
+        if fork >= ForkName::Gloas && header.proposer_index != duty_validator_index {
+            return Err(DataValidationError::BlockProposerIndexMismatch {
+                expected: duty_validator_index,
+                got: header.proposer_index,
+            });
+        }
 
-            // The beacon chain rejects bids for a different slot or beacon parent.
+        // The beacon chain rejects bids for a different slot or beacon parent.
+        if let Some((bid_slot, bid_parent_root)) = bid_fields {
             if bid_slot != header.slot {
                 return Err(DataValidationError::BidSlotMismatch {
                     expected: header.slot,
