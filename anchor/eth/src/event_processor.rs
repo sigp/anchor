@@ -525,6 +525,18 @@ impl EventProcessor {
 
         self.validate_validator_added_conflict(&owner, &validator_pubkey, &cluster_id, tx)?;
 
+        for (operator_id, share_pubkey) in share_pubkeys {
+            if let Some(existing_validator) = self
+                .db
+                .validator_using_share_key_tx(operator_id, &share_pubkey, tx)
+                .map_err(|e| ExecutionError::Database(e.to_string()))?
+            {
+                return Err(ExecutionError::InvalidEvent(format!(
+                    "Share public key {share_pubkey} for operator {operator_id} is already used by validator {existing_validator}"
+                )));
+            }
+        }
+
         // Fetch the validator metadata
         let validator_metadata = construct_validator_metadata(&validator_pubkey, &cluster_id)
             .map_err(|e| {

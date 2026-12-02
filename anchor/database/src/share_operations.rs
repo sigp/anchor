@@ -1,7 +1,7 @@
 use std::{collections::HashMap, str::FromStr};
 
 use bls::PublicKeyBytes;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use ssv_types::{OperatorId, Share};
 
 use super::{DatabaseError, NetworkDatabase, sql_operations};
@@ -23,6 +23,31 @@ impl NetworkDatabase {
                 share.encrypted_private_key
             ])?;
         Ok(())
+    }
+
+    /// Find a stored validator using this operator and share public key pair.
+    ///
+    /// Uses the event transaction so earlier registrations and removals in the same block
+    /// are visible. Liquidated validators still reserve their pairs until removed.
+    pub fn validator_using_share_key_tx(
+        &self,
+        operator_id: OperatorId,
+        share_pubkey: &PublicKeyBytes,
+        tx: &Transaction<'_>,
+    ) -> Result<Option<PublicKeyBytes>, DatabaseError> {
+        let validator_pubkey: Option<String> = tx
+            .prepare_cached(sql_operations::GET_VALIDATOR_USING_SHARE_KEY)?
+            .query_row(params![operator_id, share_pubkey.to_string()], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        validator_pubkey
+            .map(|pubkey| {
+                PublicKeyBytes::from_str(&pubkey).map_err(|e| {
+                    DatabaseError::SQLError(format!("Invalid validator pubkey in shares: {e}"))
+                })
+            })
+            .transpose()
     }
 
     /// Fetch all operator share public keys for a given validator.
