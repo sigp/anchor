@@ -20,6 +20,10 @@ use crate::{
     voluntary_exit_processor::{ExitRequest, ExitTx},
 };
 
+#[cfg(test)]
+#[path = "event_processor_tests.rs"]
+mod share_guard_tests;
+
 /// Configures event processing behaviour.
 #[derive(Clone)]
 pub enum Mode {
@@ -55,12 +59,19 @@ pub struct EventProcessor {
     pub db: Arc<NetworkDatabase>,
     /// Signal if we should only do relevant keysplitting processing
     mode: Mode,
+    #[cfg(test)]
+    occupied_share_key: Option<(OperatorId, PublicKeyBytes)>,
 }
 
 impl EventProcessor {
     /// Construct a new EventProcessor
     pub fn new(db: Arc<NetworkDatabase>, mode: Mode) -> Self {
-        Self { db, mode }
+        Self {
+            db,
+            mode,
+            #[cfg(test)]
+            occupied_share_key: None,
+        }
     }
 
     /// Process a fetched batch of logs.
@@ -526,11 +537,18 @@ impl EventProcessor {
         self.validate_validator_added_conflict(&owner, &validator_pubkey, &cluster_id, tx)?;
 
         for (operator_id, share_pubkey) in share_pubkeys {
-            if let Some(existing_validator) = self
+            let existing_validator = self
                 .db
                 .validator_using_share_key_tx(operator_id, &share_pubkey, tx)
-                .map_err(|e| ExecutionError::Database(e.to_string()))?
-            {
+                .map_err(|e| ExecutionError::Database(e.to_string()))?;
+            #[cfg(test)]
+            let existing_validator = self
+                .occupied_share_key
+                .filter(|(test_operator, _)| *test_operator == operator_id)
+                .map(|(_, validator)| validator)
+                .or(existing_validator);
+
+            if let Some(existing_validator) = existing_validator {
                 return Err(ExecutionError::InvalidEvent(format!(
                     "Share public key {share_pubkey} for operator {operator_id} is already used by validator {existing_validator}"
                 )));

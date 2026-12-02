@@ -10,3 +10,10 @@ pub mod util;
 pub mod voluntary_exit_processor;
 pub use database::SlashingProtection;
 pub use metrics::EXECUTION_EVENTS_PROCESSED;
+
+#[cfg(test)]
+extern crate self as eth;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_fixtures;
