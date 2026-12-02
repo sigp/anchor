@@ -3,7 +3,7 @@ name = "anchor"
 version = "1.4.1"
 edition = { workspace = true }
 authors = ["Sigma Prime <contact@sigmaprime.io>"]
-rust-version = "1.91.0"
+rust-version = "1.92.0"
 default-run = "anchor"
 
 [features]
