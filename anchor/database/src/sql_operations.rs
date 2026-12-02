@@ -111,6 +111,11 @@ pub const GET_SHARES: &str = r#"
     SELECT share_pubkey, encrypted_key, operator_id, cluster_id, validator_pubkey
     FROM shares WHERE operator_id = ?1
 "#;
+pub const GET_VALIDATOR_USING_SHARE_KEY: &str = r#"
+    SELECT validator_pubkey
+    FROM shares WHERE operator_id = ?1 AND share_pubkey = ?2
+    LIMIT 1
+"#;
 pub const GET_COMMITTEE_SHARE_PUBKEYS: &str = r#"
     SELECT s.validator_pubkey, s.operator_id, s.share_pubkey
     FROM shares s

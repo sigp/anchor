@@ -7,11 +7,14 @@ use std::{
 
 use alloy::primitives::{Address, Bytes};
 use bls::{PublicKeyBytes, SecretKey};
-use database::test_utils::queries;
+use database::{
+    PendingStateUpdates,
+    test_utils::{commit_and_publish, generators, queries},
+};
 use eth::{
     SlashingProtection,
     event_processor::{EventProcessor, Mode},
-    util::compute_cluster_id,
+    util::{BLS_PUBLIC_KEY_LENGTH, BLS_SIGNATURE_LENGTH, compute_cluster_id},
 };
 use ssv_types::*;
 
@@ -1278,6 +1281,206 @@ async fn test_inconsistent_share_pubkeys_skipped_and_owner_nonce_still_advances(
         }
         _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
             panic!("the valid registration should queue index sync");
+        }
+    }
+}
+
+/// A `ValidatorAdded` that reuses an operator and share public key pair already held by a stored
+/// validator must be skipped like any other malformed event: nothing is stored for it, but the
+/// owner nonce is still consumed (the contract bumps it regardless), the block still commits, and
+/// a later ordinary registration from the same owner at the advanced nonce is accepted.
+#[tokio::test]
+async fn test_occupied_share_key_skipped_and_owner_nonce_still_advances() {
+    setup_tracing();
+
+    // Arrange: an ordinary registration in block N, and a stored validator that already uses one
+    // of its operator and share public key pairs.
+    let mut test = ProcessorFixture::new();
+    let owner = Address::from_str(TEST_CLUSTER_OWNER).expect("Invalid address");
+    let operator_ids = test.get_operator_ids();
+    let skipped_block = 12440;
+    let accepted_block = 12441;
+
+    let (skipped_shares, skipped_pubkey_bytes) =
+        create_valid_shares_data_for_owner_and_nonce(&operator_ids, owner, 0);
+
+    // Occupy a pair that belongs to another operator, so the lookup has to find it in the stored
+    // shares of an operator this node does not run.
+    let own_id = test.processor.db.state().get_own_id();
+    let (occupied_position, occupied_operator_id) = operator_ids
+        .iter()
+        .map(|operator_id| OperatorId(*operator_id))
+        .enumerate()
+        .find(|(_, operator_id)| Some(*operator_id) != own_id)
+        .expect("fixture should have an operator other than our own");
+    let share_pubkey_start = BLS_SIGNATURE_LENGTH + occupied_position * BLS_PUBLIC_KEY_LENGTH;
+    let occupied_share_pubkey = PublicKeyBytes::deserialize(
+        &skipped_shares[share_pubkey_start..share_pubkey_start + BLS_PUBLIC_KEY_LENGTH],
+    )
+    .expect("Failed to read share public key from shares data");
+
+    let stored_cluster = generators::cluster::with_operators(&test.get_operators());
+    let (stored_validator, mut stored_shares) =
+        generators::validator::with_consistent_shares(&stored_cluster);
+    stored_shares
+        .iter_mut()
+        .find(|share| share.operator_id == occupied_operator_id)
+        .expect("stored validator should have a share for the occupied operator")
+        .share_pubkey = occupied_share_pubkey;
+    {
+        let mut conn = test
+            .processor
+            .db
+            .connection()
+            .expect("Failed to get database connection");
+        let tx = conn.transaction().expect("Failed to start transaction");
+        let mut pending = PendingStateUpdates::default();
+        test.processor
+            .db
+            .insert_validator_tx(
+                stored_cluster,
+                &stored_validator,
+                stored_shares,
+                &tx,
+                &mut pending,
+            )
+            .expect("Failed to insert stored validator");
+        assert_eq!(
+            test.processor
+                .db
+                .validator_using_share_key_tx(occupied_operator_id, &occupied_share_pubkey, &tx)
+                .expect("Failed to look up share key"),
+            Some(stored_validator.public_key),
+            "the stored validator should hold the occupied share key"
+        );
+        commit_and_publish(&test.processor.db, tx, pending);
+    }
+    let metadata_before = test.processor.db.state().metadata().length();
+    let shares_before = test.processor.db.state().shares().length();
+
+    let skipped_log = create_validator_added_log_at_position(
+        owner,
+        operator_ids.clone(),
+        Bytes::from(skipped_pubkey_bytes.serialize().to_vec()),
+        skipped_shares,
+        skipped_block,
+        0,
+        0,
+    );
+
+    // Act: process the registration that reuses the occupied share key.
+    let result = test
+        .processor
+        .process_logs(vec![skipped_log], true, skipped_block);
+
+    // Assert: the block commits, the skipped registration leaves no validator state behind, and
+    // the owner nonce was still consumed.
+    assert!(
+        result.is_ok(),
+        "an occupied share key should be skipped, not abort the batch"
+    );
+    assert_eq!(
+        test.processor.db.state().get_last_processed_block(),
+        skipped_block,
+        "the block containing the skipped registration should still commit"
+    );
+
+    let skipped_pubkey_str = format!("0x{}", hex::encode(skipped_pubkey_bytes.serialize()));
+    let cluster_id = compute_cluster_id(owner, &operator_ids);
+    {
+        let mut conn = test
+            .processor
+            .db
+            .connection()
+            .expect("Failed to get database connection");
+        let tx = conn.transaction().expect("Failed to start transaction");
+        assert!(
+            queries::get_validator(&skipped_pubkey_str, &tx).is_none(),
+            "no validator metadata should be stored for the skipped registration"
+        );
+        assert!(
+            queries::get_shares(&skipped_pubkey_bytes, &tx).is_none(),
+            "no shares should be stored for the skipped registration"
+        );
+        assert!(
+            queries::get_cluster(cluster_id, &tx).is_none(),
+            "no cluster should be created for the skipped registration"
+        );
+    }
+    assert_eq!(
+        test.processor.db.state().metadata().length(),
+        metadata_before,
+        "no validator metadata should be loaded in memory for the skipped registration"
+    );
+    assert_eq!(
+        test.processor.db.state().shares().length(),
+        shares_before,
+        "no shares should be loaded in memory for the skipped registration"
+    );
+    assert_eq!(
+        test.processor
+            .db
+            .get_nonce_for_owner(owner)
+            .expect("Failed to read owner nonce"),
+        Some(0),
+        "the owner nonce should be consumed by the skipped registration"
+    );
+
+    tokio::select! {
+        validator_key = test.index_sync_rx.recv() => {
+            panic!("skipped registration should not queue index sync: {validator_key:?}");
+        }
+        _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {}
+    }
+
+    // Act: the same owner registers an ordinary validator at the advanced nonce.
+    let (accepted_shares, accepted_pubkey_bytes) =
+        create_valid_shares_data_for_owner_and_nonce(&operator_ids, owner, 1);
+    let accepted_log = create_validator_added_log_at_position(
+        owner,
+        operator_ids.clone(),
+        Bytes::from(accepted_pubkey_bytes.serialize().to_vec()),
+        accepted_shares,
+        accepted_block,
+        0,
+        0,
+    );
+    let result = test
+        .processor
+        .process_logs(vec![accepted_log], true, accepted_block);
+
+    // Assert: the registration is accepted and progress advances past the skipped block.
+    assert!(
+        result.is_ok(),
+        "ordinary registration at the advanced nonce should succeed"
+    );
+    let accepted_pubkey_str = format!("0x{}", hex::encode(accepted_pubkey_bytes.serialize()));
+    verify_validator_added(&test.processor, &accepted_pubkey_str);
+    verify_cluster_created(&test.processor, owner, &operator_ids);
+    assert_eq!(
+        test.processor.db.state().get_last_processed_block(),
+        accepted_block,
+        "processing should advance past the skipped registration's block"
+    );
+    assert_eq!(
+        test.processor
+            .db
+            .get_nonce_for_owner(owner)
+            .expect("Failed to read owner nonce"),
+        Some(1),
+        "the accepted registration should consume the next nonce"
+    );
+
+    tokio::select! {
+        validator_key = test.index_sync_rx.recv() => {
+            assert_eq!(
+                validator_key,
+                Some(accepted_pubkey_bytes),
+                "only the accepted registration should queue index sync"
+            );
+        }
+        _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
+            panic!("the accepted registration should queue index sync");
         }
     }
 }

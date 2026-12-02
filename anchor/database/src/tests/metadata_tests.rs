@@ -16,7 +16,13 @@ mod tests {
     const TEST_NETWORK_1: &str = "testnet1";
     const TEST_NETWORK_2: &str = "testnet2";
     const PRODUCTION_BASELINE_MIGRATION_VERSION: i32 = 1;
-    const CURRENT_SCHEMA_MIGRATION_VERSION: i32 = 2;
+    const PRE_SHARE_KEY_INDEX_MIGRATION_VERSION: i32 = 2;
+    const SHARE_KEY_INDEX_MIGRATION_VERSION: i32 = 3;
+    const CURRENT_SCHEMA_MIGRATIONS: [i32; 3] = [
+        PRODUCTION_BASELINE_MIGRATION_VERSION,
+        PRE_SHARE_KEY_INDEX_MIGRATION_VERSION,
+        SHARE_KEY_INDEX_MIGRATION_VERSION,
+    ];
     const SEEDED_BLOCK_NUMBER: u64 = 42;
 
     #[test]
@@ -28,17 +34,14 @@ mod tests {
         // Act: initialize the database through the runtime path.
         schema::ensure_up_to_date(&db_path, TEST_NETWORK_1).expect("Failed to create new database");
 
-        // Assert: fresh DBs apply the production baseline and the first refinery migration.
+        // Assert: fresh DBs apply the baseline and all refinery upgrades.
         let conn = Connection::open(&db_path).expect("Failed to open database");
         let metadata = queries::get_metadata(&conn).expect("Failed to get metadata");
         assert_eq!(metadata.network_name, TEST_NETWORK_1);
         assert_eq!(metadata.block_number, 0);
         assert_eq!(
             get_applied_migration_versions(&conn),
-            vec![
-                PRODUCTION_BASELINE_MIGRATION_VERSION,
-                CURRENT_SCHEMA_MIGRATION_VERSION,
-            ]
+            CURRENT_SCHEMA_MIGRATIONS
         );
         assert!(
             has_validator_index(&conn),
@@ -91,11 +94,10 @@ mod tests {
         let db_path = temp_dir.path().join("test.db");
         create_manual_v1_database(&db_path);
 
-        // Act: adopt it into refinery and run the first refinery migration.
+        // Act: adopt it into refinery and apply all pending migrations.
         schema::ensure_up_to_date(&db_path, TEST_NETWORK_1).expect("Adoption should succeed");
 
-        // Assert: the runtime state is preserved, refinery history is initialized, and the
-        // combined V2 migration materializes the current schema.
+        // Assert: runtime state is preserved and refinery history includes every migration.
         let conn = Connection::open(&db_path).expect("Failed to open adopted database");
         let metadata = queries::get_metadata(&conn).expect("Failed to get metadata");
         assert_eq!(metadata.network_name, TEST_NETWORK_1);
@@ -103,10 +105,7 @@ mod tests {
         assert_eq!(get_metadata_max_operator_id_seen(&conn), None);
         assert_eq!(
             get_applied_migration_versions(&conn),
-            vec![
-                PRODUCTION_BASELINE_MIGRATION_VERSION,
-                CURRENT_SCHEMA_MIGRATION_VERSION,
-            ]
+            CURRENT_SCHEMA_MIGRATIONS
         );
         assert!(
             has_validator_index(&conn),
@@ -116,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stamped_v1_restart_recovers_and_applies_v2() {
+    fn test_stamped_v1_restart_recovers_and_applies_pending_migrations() {
         // Arrange: create the exact restart state after the bridge stamps V1 into
         // `refinery_schema_history` but before the later runtime call applies V2.
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -129,9 +128,9 @@ mod tests {
 
         // Act: restart through the normal cutover path.
         schema::ensure_up_to_date(&db_path, TEST_NETWORK_1)
-            .expect("Restart should recover and apply V2");
+            .expect("Restart should recover and apply pending migrations");
 
-        // Assert: the retry path applies V2 and initializes the runtime metadata fields.
+        // Assert: the retry applies pending migrations and initializes runtime metadata fields.
         let conn = Connection::open(&db_path).expect("Failed to reopen recovered database");
         let metadata = queries::get_metadata(&conn).expect("Failed to get metadata");
         assert_eq!(metadata.network_name, TEST_NETWORK_1);
@@ -139,10 +138,7 @@ mod tests {
         assert_eq!(get_metadata_max_operator_id_seen(&conn), None);
         assert_eq!(
             get_applied_migration_versions(&conn),
-            vec![
-                PRODUCTION_BASELINE_MIGRATION_VERSION,
-                CURRENT_SCHEMA_MIGRATION_VERSION,
-            ]
+            CURRENT_SCHEMA_MIGRATIONS
         );
         assert!(
             has_validator_index(&conn),
@@ -153,9 +149,9 @@ mod tests {
 
     #[test]
     fn test_refinery_managed_restart_without_metadata_row_recovers() {
-        // Arrange: create the partial fresh-DB state after refinery has applied V1/V2 and written
-        // `refinery_schema_history`, but before `ensure_metadata_row()` has inserted the singleton
-        // metadata row.
+        // Arrange: create the partial fresh-DB state after refinery has applied the migrations and
+        // written `refinery_schema_history`, but before `ensure_metadata_row()` has
+        // inserted the singleton metadata row.
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = temp_dir.path().join("test.db");
         let mut conn = Connection::open(&db_path)
@@ -175,15 +171,64 @@ mod tests {
         assert_eq!(get_metadata_max_operator_id_seen(&conn), Some(0));
         assert_eq!(
             get_applied_migration_versions(&conn),
-            vec![
-                PRODUCTION_BASELINE_MIGRATION_VERSION,
-                CURRENT_SCHEMA_MIGRATION_VERSION,
-            ]
+            CURRENT_SCHEMA_MIGRATIONS
         );
         assert!(
             has_validator_index(&conn),
             "the recovered fresh DB should still have the validator index"
         );
+    }
+
+    #[test]
+    fn test_v2_upgrade_preserves_legacy_rows_with_the_same_share_pair() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        schema::migrations::runner()
+            .set_target(refinery::Target::Version(
+                PRE_SHARE_KEY_INDEX_MIGRATION_VERSION,
+            ))
+            .run(&mut conn)
+            .unwrap();
+
+        // Store only opaque identifiers to exercise the migration of existing data.
+        conn.execute(
+            "INSERT INTO metadata (schema_version, domain_type, network_name) VALUES (4, 0, ?1)",
+            [TEST_NETWORK_1],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO operators (operator_id, public_key, owner_address)
+             VALUES (1, 'operator', 'owner');
+             INSERT INTO clusters (cluster_id, owner) VALUES (X'01', 'owner');
+             INSERT INTO cluster_members (cluster_id, operator_id) VALUES (X'01', 1);
+             INSERT INTO validators (validator_pubkey, cluster_id)
+             VALUES ('validator-a', X'01'), ('validator-b', X'01');
+             INSERT INTO shares (validator_pubkey, cluster_id, operator_id, share_pubkey)
+             VALUES ('validator-a', X'01', 1, 'share'), ('validator-b', X'01', 1, 'share');",
+        )
+        .unwrap();
+        drop(conn);
+
+        schema::ensure_up_to_date(&db_path, TEST_NETWORK_1).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(
+            get_applied_migration_versions(&conn),
+            CURRENT_SCHEMA_MIGRATIONS
+        );
+        let mut stmt = conn
+            .prepare(
+                "SELECT validator_pubkey FROM shares
+                 WHERE operator_id = 1 AND share_pubkey = 'share' ORDER BY validator_pubkey",
+            )
+            .unwrap();
+        let validators: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(validators, ["validator-a", "validator-b"]);
     }
 
     #[test]
