@@ -451,21 +451,24 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
 
         // Gloas commits to both the block and payload root. Earlier forks retain their
         // blinded-first decoding, including the full-contents fallback.
-        let header = if fork >= ForkName::Gloas {
-            value
-                .decode_gloas_proposal::<E>()
-                .map(|proposal| BeaconBlock::Gloas(proposal.block).block_header())
-                .map_err(DataValidationError::DecodeError)?
+        let (header, bid_fields) = if fork >= ForkName::Gloas {
+            let proposal = value.decode_gloas_proposal::<E>()?;
+            let bid = &proposal.block.body.signed_execution_payload_bid.message;
+            let bid_fields = (bid.slot, bid.parent_block_root);
+            (
+                BeaconBlock::Gloas(proposal.block).block_header(),
+                Some(bid_fields),
+            )
         } else {
-            value
+            let header = value
                 .decode_blinded_block::<E>()
                 .map(|block| block.block_header())
                 .or_else(|_| {
                     value
                         .decode_block_contents::<E>()
                         .map(|block| block.block().block_header())
-                })
-                .map_err(DataValidationError::DecodeError)?
+                })?;
+            (header, None)
         };
 
         // The block is signed under `header.slot` and slashing protection keys on it, so when
@@ -480,15 +483,29 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
             });
         }
 
-        // SIP-94 §4: every operator signs the block root with the duty validator's key and the
-        // beacon node verifies it against `proposer_index`, so a foreign index must fail
-        // consensus here rather than lose the slot at publication. Gloas-only, like go-ssv.
-        let duty_validator_index = u64::from(value.duty.validator_index);
-        if fork >= ForkName::Gloas && header.proposer_index != duty_validator_index {
-            return Err(DataValidationError::BlockProposerIndexMismatch {
-                expected: duty_validator_index,
-                got: header.proposer_index,
-            });
+        if let Some((bid_slot, bid_parent_root)) = bid_fields {
+            // SIP-94 §4: the beacon node verifies the block signature against `proposer_index`.
+            let duty_validator_index = u64::from(value.duty.validator_index);
+            if header.proposer_index != duty_validator_index {
+                return Err(DataValidationError::BlockProposerIndexMismatch {
+                    expected: duty_validator_index,
+                    got: header.proposer_index,
+                });
+            }
+
+            // The beacon chain rejects bids for a different slot or beacon parent.
+            if bid_slot != header.slot {
+                return Err(DataValidationError::BidSlotMismatch {
+                    expected: header.slot,
+                    got: bid_slot,
+                });
+            }
+            if bid_parent_root != header.parent_root {
+                return Err(DataValidationError::BidParentRootMismatch {
+                    expected: header.parent_root,
+                    got: bid_parent_root,
+                });
+            }
         }
 
         if !self.disable_slashing_protection {
@@ -541,6 +558,10 @@ pub enum DataValidationError {
     BlockSlotMismatch { expected: Slot, got: Slot },
     #[error("wrong block proposer index: expected {expected}, got {got}")]
     BlockProposerIndexMismatch { expected: u64, got: u64 },
+    #[error("wrong Gloas bid slot: expected {expected}, got {got}")]
+    BidSlotMismatch { expected: Slot, got: Slot },
+    #[error("wrong Gloas bid parent block root: expected {expected}, got {got}")]
+    BidParentRootMismatch { expected: Hash256, got: Hash256 },
     #[error("Block proposal would be slashable: {0}")]
     SlashableBlockProposal(NotSafe),
 }
@@ -3471,12 +3492,23 @@ mod tests {
         }
     }
 
-    /// SSZ bytes of an empty Gloas `BeaconBlock` whose internal slot equals `slot`.
-    fn gloas_block_bytes(spec: &ChainSpec, slot: Slot) -> Vec<u8> {
+    fn gloas_block_with_matching_bid(
+        spec: &ChainSpec,
+        slot: Slot,
+    ) -> BeaconBlockGloas<MainnetEthSpec> {
         let mut block = BeaconBlockGloas::<MainnetEthSpec>::empty(spec);
         block.slot = slot;
+        block.parent_root = Hash256::repeat_byte(1);
+        let bid = &mut block.body.signed_execution_payload_bid.message;
+        bid.slot = slot;
+        bid.parent_block_root = block.parent_root;
+        block
+    }
+
+    /// SSZ bytes of a Gloas proposal with an external bid that matches the block.
+    fn gloas_block_bytes(spec: &ChainSpec, slot: Slot) -> Vec<u8> {
         GloasProposalData {
-            block,
+            block: gloas_block_with_matching_bid(spec, slot),
             payload_root: Hash256::ZERO,
         }
         .as_ssz_bytes()
@@ -3560,8 +3592,7 @@ mod tests {
             for root_present in [false, true] {
                 // Arrange: exercise all four builder/root combinations.
                 let spec = gloas_scheduled_spec();
-                let mut block = BeaconBlockGloas::<MainnetEthSpec>::empty(&spec);
-                block.slot = gloas_era_slot();
+                let mut block = gloas_block_with_matching_bid(&spec, gloas_era_slot());
                 block
                     .body
                     .signed_execution_payload_bid
@@ -3863,6 +3894,69 @@ mod tests {
             result.is_ok(),
             "a pre-Gloas proposer-index mismatch should still validate, got {:?}",
             result.err()
+        );
+    }
+
+    #[test]
+    fn do_validation_rejects_gloas_bid_slot_mismatch() {
+        let spec = gloas_scheduled_spec();
+        let slot = gloas_era_slot();
+        let mut proposal = GloasProposalData {
+            block: gloas_block_with_matching_bid(&spec, slot),
+            payload_root: Hash256::ZERO,
+        };
+        let our_value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        let bid_slot = slot + 1;
+        proposal
+            .block
+            .body
+            .signed_execution_payload_bid
+            .message
+            .slot = bid_slot;
+        let value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
+
+        let result = validator.do_validation(&value, &our_value);
+
+        assert!(
+            matches!(
+                result,
+                Err(DataValidationError::BidSlotMismatch { expected, got })
+                    if expected == slot && got == bid_slot
+            ),
+            "expected BidSlotMismatch for block slot {slot} and bid slot {bid_slot}, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn do_validation_rejects_gloas_bid_parent_root_mismatch() {
+        let spec = gloas_scheduled_spec();
+        let slot = gloas_era_slot();
+        let mut proposal = GloasProposalData {
+            block: gloas_block_with_matching_bid(&spec, slot),
+            payload_root: Hash256::ZERO,
+        };
+        let our_value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        let block_parent = proposal.block.parent_root;
+        let bid_parent = Hash256::repeat_byte(2);
+        proposal
+            .block
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_root = bid_parent;
+        let value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
+
+        let result = validator.do_validation(&value, &our_value);
+
+        assert!(
+            matches!(
+                result,
+                Err(DataValidationError::BidParentRootMismatch { expected, got })
+                    if expected == block_parent && got == bid_parent
+            ),
+            "expected BidParentRootMismatch for block parent {block_parent} and bid parent {bid_parent}, got {result:?}"
         );
     }
 
