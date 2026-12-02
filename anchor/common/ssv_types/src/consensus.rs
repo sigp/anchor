@@ -270,6 +270,12 @@ impl ProposerConsensusData {
             return Err(DecodeError::NoMatchingVariant);
         }
         let proposal = GloasProposalData::<E>::from_ssz_bytes(&self.data_ssz)?;
+        // Gloas carries deposits through execution requests. Its legacy body list must be empty.
+        if !proposal.block.body.deposits.is_empty() {
+            return Err(DecodeError::BytesInvalid(
+                "Gloas block body contains legacy deposits".into(),
+            ));
+        }
         proposal.validate_payload_root()?;
         Ok(proposal)
     }
@@ -3728,6 +3734,60 @@ mod tests {
             "matching Gloas version at a Gloas-era slot should validate, got {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn do_validation_accepts_gloas_deposit_requests_but_rejects_legacy_deposits() {
+        let spec = gloas_scheduled_spec();
+        let slot = gloas_era_slot();
+        let mut block = BeaconBlockGloas::<MainnetEthSpec>::empty(&spec);
+        block.slot = slot;
+        let bid = &mut block.body.signed_execution_payload_bid.message;
+        bid.slot = slot;
+        bid.parent_block_root = block.parent_root;
+
+        let data = types::DepositData {
+            pubkey: PublicKeyBytes::empty(),
+            withdrawal_credentials: Hash256::ZERO,
+            amount: 32_000_000_000,
+            signature: bls::SignatureBytes::empty(),
+        };
+        block
+            .body
+            .parent_execution_requests
+            .deposits
+            .push(types::DepositRequest {
+                pubkey: data.pubkey,
+                withdrawal_credentials: data.withdrawal_credentials,
+                amount: data.amount,
+                signature: data.signature.clone(),
+                index: 0,
+            })
+            .unwrap();
+        let mut proposal = GloasProposalData {
+            block,
+            payload_root: Hash256::ZERO,
+        };
+        let our_value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
+        validator.do_validation(&our_value, &our_value).unwrap();
+
+        proposal
+            .block
+            .body
+            .deposits
+            .push(types::Deposit {
+                proof: Default::default(),
+                data,
+            })
+            .unwrap();
+        let value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        assert!(matches!(
+            validator.do_validation(&value, &our_value),
+            Err(DataValidationError::DecodeError(DecodeError::BytesInvalid(
+                _
+            )))
+        ));
     }
 
     #[test]
