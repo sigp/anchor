@@ -270,12 +270,6 @@ impl ProposerConsensusData {
             return Err(DecodeError::NoMatchingVariant);
         }
         let proposal = GloasProposalData::<E>::from_ssz_bytes(&self.data_ssz)?;
-        // Gloas carries deposits through execution requests. Its legacy body list must be empty.
-        if !proposal.block.body.deposits.is_empty() {
-            return Err(DecodeError::BytesInvalid(
-                "Gloas block body contains legacy deposits".into(),
-            ));
-        }
         proposal.validate_payload_root()?;
         Ok(proposal)
     }
@@ -3746,25 +3740,19 @@ mod tests {
         bid.slot = slot;
         bid.parent_block_root = block.parent_root;
 
-        let data = types::DepositData {
-            pubkey: PublicKeyBytes::empty(),
-            withdrawal_credentials: Hash256::ZERO,
-            amount: 32_000_000_000,
-            signature: bls::SignatureBytes::empty(),
-        };
         block
             .body
             .parent_execution_requests
             .deposits
             .push(types::DepositRequest {
-                pubkey: data.pubkey,
-                withdrawal_credentials: data.withdrawal_credentials,
-                amount: data.amount,
-                signature: data.signature.clone(),
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::ZERO,
+                amount: 32_000_000_000,
+                signature: bls::SignatureBytes::empty(),
                 index: 0,
             })
             .unwrap();
-        let mut proposal = GloasProposalData {
+        let proposal = GloasProposalData {
             block,
             payload_root: Hash256::ZERO,
         };
@@ -3772,21 +3760,13 @@ mod tests {
         let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
         validator.do_validation(&our_value, &our_value).unwrap();
 
-        proposal
-            .block
-            .body
-            .deposits
-            .push(types::Deposit {
-                proof: Default::default(),
-                data,
-            })
-            .unwrap();
-        let value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        // Lighthouse v8.3.0 encoded this same proposal with one additional legacy body deposit.
+        let bytes = include_bytes!("../testdata/gloas_proposal_one_legacy_deposit.ssz");
+        let value = proposer_consensus_data(slot, ForkName::Gloas, bytes.to_vec());
         assert!(matches!(
             validator.do_validation(&value, &our_value),
-            Err(DataValidationError::DecodeError(DecodeError::BytesInvalid(
-                _
-            )))
+            Err(DataValidationError::DecodeError(DecodeError::BytesInvalid(reason)))
+                if reason == "ProgressiveVariableList of 1 items exceeds maximum of 0"
         ));
     }
 
