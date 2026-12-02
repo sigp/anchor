@@ -1,9 +1,9 @@
 [package]
 name = "anchor"
-version = "1.3.2"
+version = "1.4.1"
 edition = { workspace = true }
 authors = ["Sigma Prime <contact@sigmaprime.io>"]
-rust-version = "1.91.0"
+rust-version = "1.92.0"
 default-run = "anchor"
 
 [features]
@@ -26,6 +26,7 @@ global_config = { workspace = true }
 keygen = { workspace = true }
 keysplit = { workspace = true }
 logging = { workspace = true }
+rustls = { workspace = true }
 task_executor = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -73,25 +73,25 @@ ssv_types = { path = "anchor/common/ssv_types" }
 subnet_service = { path = "anchor/subnet_service" }
 version = { path = "anchor/common/version" }
 
-# Lighthouse v8.3.0 (014ba06b56514d383426f2c727e7233dad973e0d)
-beacon_node_fallback = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-bls = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-builder_store = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-builder_types = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-eth2 = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-eth2_keystore = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-eth2_network_config = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-health_metrics = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-metrics = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-network_utils = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-slashing_protection = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-slot_clock = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-task_executor = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-types = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-validator_metrics = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-validator_services = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-validator_store = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
-workspace_members = { git = "https://github.com/sigp/lighthouse", rev = "014ba06b56514d383426f2c727e7233dad973e0d" }
+# Lighthouse v8.4.0-rc.1 (a7de6b0aab1a71344316a50b74cc78fbe3a01d75)
+beacon_node_fallback = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+bls = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+builder_store = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+builder_types = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+eth2 = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+eth2_keystore = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+eth2_network_config = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+health_metrics = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+metrics = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+network_utils = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+slashing_protection = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+slot_clock = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+task_executor = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+types = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+validator_metrics = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+validator_services = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+validator_store = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
+workspace_members = { git = "https://github.com/sigp/lighthouse", rev = "a7de6b0aab1a71344316a50b74cc78fbe3a01d75" }
 
 alloy = { version = "1.2.1", features = [
     "sol-types",
@@ -121,7 +121,7 @@ futures = "0.3.30"
 hex = "0.4.3"
 hyper = "1.4"
 indexmap = "2.7.0"
-libp2p = { version = "0.57", default-features = false, features = [
+libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = [
     "identify",
     "yamux",
     "noise",
@@ -146,11 +146,12 @@ parking_lot = "0.12"
 pbkdf2 = "0.12.2"
 prometheus-client = "0.25.0"
 r2d2 = "0.8.10"
-r2d2_sqlite = "0.32.0"
+r2d2_sqlite = "0.36"
 rand = "0.9"
 reqwest = "0.12.12"
 rpassword = "7.4.0"
-rusqlite = { version = "0.38.0", features = ["fallible_uint"] }
+rusqlite = { version = "0.41", features = ["fallible_uint"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 safe_arith = "0.1.0"
 sensitive_url = "0.1"
 serde = { version = "1.0.208", features = ["derive"] }
@@ -188,18 +189,12 @@ zeroize = "1.8.1"
 # effect from the root workspace, so Lighthouse's copy is inert here and these must
 # be kept in sync with it or the `types` crate will not compile.
 # FIXME(eip-7688): EIP-7688 development patches
-ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "8955d22edc7633f26fe3b5ac933facb5121d717a" }
+ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "043f8b94c381aba694ad645d34a04c1118d1c119" }
 milhouse = { git = "https://github.com/sigp/milhouse", rev = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38" }
 ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
 ethereum_ssz_derive = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
 tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
 tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
-
-libp2p = { git = "https://github.com/sigp/rust-libp2p.git", rev = "accba72bb4eafc692ac518339ef2c4080b6f8461" }
-libp2p-core = { git = "https://github.com/sigp/rust-libp2p.git", rev = "accba72bb4eafc692ac518339ef2c4080b6f8461" }
-libp2p-swarm = { git = "https://github.com/sigp/rust-libp2p.git", rev = "accba72bb4eafc692ac518339ef2c4080b6f8461" }
-libp2p-tcp = { git = "https://github.com/sigp/rust-libp2p.git", rev = "accba72bb4eafc692ac518339ef2c4080b6f8461" }
-libp2p-yamux = { git = "https://github.com/sigp/rust-libp2p.git", rev = "accba72bb4eafc692ac518339ef2c4080b6f8461" }
 
 [profile.maxperf]
 inherits = "release"
