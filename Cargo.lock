@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "account_utils"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "eth2_keystore",
@@ -239,7 +239,7 @@ dependencies = [
  "itoa",
  "serde",
  "serde_json",
- "winnow",
+ "winnow 0.7.15",
 ]
 
 [[package]]
@@ -706,7 +706,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6df77fea9d6a2a75c0ef8d2acbdfd92286cc599983d3175ccdc170d3433d249"
 dependencies = [
  "serde",
- "winnow",
+ "winnow 0.7.15",
 ]
 
 [[package]]
@@ -811,7 +811,7 @@ name = "anchor"
 version = "1.4.1"
 dependencies = [
  "assert_cmd",
- "async-channel 1.9.0",
+ "async-channel",
  "bls",
  "clap",
  "cli",
@@ -837,7 +837,7 @@ dependencies = [
 name = "anchor_validator_store"
 version = "0.1.0"
 dependencies = [
- "async-channel 1.9.0",
+ "async-channel",
  "beacon_node_fallback",
  "bls",
  "builder_types",
@@ -1298,20 +1298,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81953c529336010edd6d8e358f886d9581267795c61b19475b71314bffa46d35"
 dependencies = [
  "concurrent-queue",
- "event-listener 2.5.3",
+ "event-listener",
  "futures-core",
-]
-
-[[package]]
-name = "async-channel"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
-dependencies = [
- "concurrent-queue",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -1536,7 +1524,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "beacon_node_fallback"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "clap",
@@ -1645,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "bls"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "alloy-primitives 1.5.7",
  "blst",
@@ -1745,7 +1733,7 @@ dependencies = [
 [[package]]
 name = "builder_store"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "account_utils",
  "bls",
@@ -1764,7 +1752,7 @@ dependencies = [
 [[package]]
 name = "builder_types"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "context_deserialize",
@@ -2567,7 +2555,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -2606,7 +2594,7 @@ dependencies = [
 [[package]]
 name = "deposit_contract"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
@@ -2785,7 +2773,7 @@ dependencies = [
  "enr",
  "fnv",
  "futures",
- "hashlink 0.12.2",
+ "hashlink",
  "hex",
  "hkdf",
  "lazy_static",
@@ -2953,7 +2941,7 @@ dependencies = [
 [[package]]
 name = "eip_3076"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "ethereum_serde_utils 0.8.1",
@@ -3196,7 +3184,7 @@ dependencies = [
 [[package]]
 name = "eth2"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "builder_types",
@@ -3210,6 +3198,7 @@ dependencies = [
  "fork_choice",
  "futures",
  "futures-util",
+ "lighthouse_version",
  "mediatype",
  "pretty_reqwest_error",
  "proto_array",
@@ -3227,7 +3216,7 @@ dependencies = [
 [[package]]
 name = "eth2_config"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "paste",
  "types",
@@ -3236,7 +3225,7 @@ dependencies = [
 [[package]]
 name = "eth2_interop_keypairs"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "ethereum_hashing 0.8.0",
@@ -3249,7 +3238,7 @@ dependencies = [
 [[package]]
 name = "eth2_key_derivation"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "num-bigint-dig",
@@ -3261,7 +3250,7 @@ dependencies = [
 [[package]]
 name = "eth2_keystore"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "aes 0.8.4",
  "bls",
@@ -3285,7 +3274,7 @@ dependencies = [
 [[package]]
 name = "eth2_network_config"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bytes",
  "enr",
@@ -3306,7 +3295,7 @@ dependencies = [
 [[package]]
 name = "eth2_wallet"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "eth2_key_derivation",
  "eth2_keystore",
@@ -3397,27 +3386,6 @@ name = "event-listener"
 version = "2.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0206175f82b8d6bf6652ff7d71a1e27fd2e4efde587fd368662814d6ec1d9ce0"
-
-[[package]]
-name = "event-listener"
-version = "5.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13b66accf52311f30a0db42147dadea9850cb48cd070028831ae5f5d4b856ab"
-dependencies = [
- "concurrent-queue",
- "parking",
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener 5.4.1",
- "pin-project-lite",
-]
 
 [[package]]
 name = "eventsource-stream"
@@ -3538,7 +3506,7 @@ dependencies = [
 [[package]]
 name = "filesystem"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "winapi",
  "windows-acl",
@@ -3565,7 +3533,7 @@ dependencies = [
 [[package]]
 name = "fixed_bytes"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "alloy-primitives 1.5.7",
  "safe_arith",
@@ -3641,7 +3609,7 @@ dependencies = [
 [[package]]
 name = "fork_choice"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -3947,7 +3915,7 @@ dependencies = [
 [[package]]
 name = "graffiti_file"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "serde",
@@ -4044,15 +4012,6 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea0b22561a9c04a7cb1a302c013e0259cd3b4bb619f145b32f72b8b4bcbed230"
-dependencies = [
- "hashbrown 0.16.1",
-]
-
-[[package]]
-name = "hashlink"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
@@ -4063,7 +4022,7 @@ dependencies = [
 [[package]]
 name = "health_metrics"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "eth2",
  "metrics",
@@ -4640,7 +4599,7 @@ dependencies = [
 [[package]]
 name = "int_to_bytes"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bytes",
 ]
@@ -4897,7 +4856,7 @@ dependencies = [
 [[package]]
 name = "kzg"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "educe",
  "ethereum_hashing 0.8.0",
@@ -4942,8 +4901,8 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libp2p"
-version = "0.57.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.58.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "bytes",
  "either",
@@ -4975,8 +4934,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-allow-block-list"
-version = "0.7.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.8.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -4986,7 +4945,7 @@ dependencies = [
 [[package]]
 name = "libp2p-connection-limits"
 version = "0.8.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -4996,8 +4955,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-core"
-version = "0.44.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.45.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "either",
  "fnv",
@@ -5020,8 +4979,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-dns"
-version = "0.45.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.45.1"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "hickory-resolver",
@@ -5035,9 +4994,8 @@ dependencies = [
 [[package]]
 name = "libp2p-gossipsub"
 version = "0.51.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
- "async-channel 2.5.0",
  "asynchronous-codec",
  "base64 0.23.1",
  "byteorder",
@@ -5047,7 +5005,7 @@ dependencies = [
  "futures",
  "futures-timer",
  "getrandom 0.4.2",
- "hashlink 0.12.2",
+ "hashlink",
  "hex_fmt",
  "libp2p-core",
  "libp2p-identity",
@@ -5064,8 +5022,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-identify"
-version = "0.48.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.49.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "either",
@@ -5084,9 +5042,9 @@ dependencies = [
 
 [[package]]
 name = "libp2p-identity"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d77f16caa4f4d2667a1fad5bb1a3a4a4556967c1bff93525ebb2975847fa3de"
+checksum = "4af6ad75465f6bf26a1001ddbf6f2b6b84a4673bf6de289f68cdbb1430098627"
 dependencies = [
  "asn1_der",
  "bs58",
@@ -5104,8 +5062,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-mdns"
-version = "0.49.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.50.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "hickory-proto",
@@ -5122,8 +5080,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-metrics"
-version = "0.18.1"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.19.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -5139,8 +5097,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-noise"
-version = "0.47.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.48.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -5162,18 +5120,18 @@ dependencies = [
 
 [[package]]
 name = "libp2p-peer-store"
-version = "0.1.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.2.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
- "hashlink 0.12.2",
+ "hashlink",
  "libp2p-core",
  "libp2p-swarm",
 ]
 
 [[package]]
 name = "libp2p-ping"
-version = "0.48.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.49.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -5187,8 +5145,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-plaintext"
-version = "0.44.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.45.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -5202,8 +5160,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-quic"
-version = "0.14.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.15.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -5223,8 +5181,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-request-response"
-version = "0.30.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.31.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-bounded",
@@ -5239,14 +5197,14 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm"
 version = "0.49.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "either",
  "fnv",
  "futures",
  "futures-timer",
  "getrandom 0.4.2",
- "hashlink 0.12.2",
+ "hashlink",
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm-derive",
@@ -5261,8 +5219,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-swarm-derive"
-version = "0.36.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.37.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "heck",
  "quote",
@@ -5271,8 +5229,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-swarm-test"
-version = "0.7.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.8.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "async-trait",
  "futures",
@@ -5288,8 +5246,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-tcp"
-version = "0.45.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.46.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -5303,8 +5261,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-tls"
-version = "0.7.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.8.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-rustls",
@@ -5321,8 +5279,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-upnp"
-version = "0.7.1"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.8.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -5335,8 +5293,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-yamux"
-version = "0.48.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.49.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -5356,9 +5314,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.36.0"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
+checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
 dependencies = [
  "cc",
  "pkg-config",
@@ -5370,6 +5328,11 @@ name = "libyaml-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
+
+[[package]]
+name = "lighthouse_version"
+version = "8.4.0-rc.1"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 
 [[package]]
 name = "linux-raw-sys"
@@ -5401,7 +5364,7 @@ dependencies = [
 [[package]]
 name = "lockfile"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "fs2",
 ]
@@ -5432,7 +5395,7 @@ dependencies = [
 [[package]]
 name = "logging"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "chrono",
  "logroller",
@@ -5478,7 +5441,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 [[package]]
 name = "lru_cache"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "fnv",
 ]
@@ -5559,7 +5522,7 @@ dependencies = [
 [[package]]
 name = "merkle_proof"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "alloy-primitives 1.5.7",
  "ethereum_hashing 0.8.0",
@@ -5675,7 +5638,7 @@ dependencies = [
 [[package]]
 name = "metrics"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "prometheus",
 ]
@@ -5800,8 +5763,8 @@ dependencies = [
 
 [[package]]
 name = "multistream-select"
-version = "0.14.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.15.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "bytes",
  "futures",
@@ -5923,7 +5886,7 @@ dependencies = [
 [[package]]
 name = "network_utils"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "discv5",
  "enr",
@@ -6534,7 +6497,7 @@ dependencies = [
 [[package]]
 name = "pretty_reqwest_error"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "reqwest",
  "sensitive_url",
@@ -6594,7 +6557,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.4+spec-1.1.0",
+ "toml_edit",
 ]
 
 [[package]]
@@ -6632,7 +6595,7 @@ dependencies = [
 name = "processor"
 version = "0.1.0"
 dependencies = [
- "async-channel 1.9.0",
+ "async-channel",
  "futures",
  "metrics",
  "num_cpus",
@@ -6756,8 +6719,8 @@ dependencies = [
 
 [[package]]
 name = "prost-codec"
-version = "0.4.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.5.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -6782,7 +6745,7 @@ dependencies = [
 [[package]]
 name = "proto_array"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -6837,7 +6800,7 @@ dependencies = [
 name = "qbft_manager"
 version = "0.1.0"
 dependencies = [
- "async-channel 1.9.0",
+ "async-channel",
  "bls",
  "dashmap",
  "database",
@@ -6956,9 +6919,9 @@ dependencies = [
 
 [[package]]
 name = "r2d2_sqlite"
-version = "0.32.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2ebd03c29250cdf191da93a35118b4567c2ef0eacab54f65e058d6f4c9965f6"
+checksum = "7c9d912daf39c2fffcb3b93409f025f5de84f6bfa1e902c2700dd5eb558026fc"
 dependencies = [
  "r2d2",
  "rusqlite",
@@ -7161,9 +7124,9 @@ dependencies = [
 
 [[package]]
 name = "refinery"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee5133e5b207e5703c2a4a9dc9bd8c8f2cc74c4ac04ca5510acaa907012c77ac"
+checksum = "8e48a123dfddb4e33b888a233e3dd8f428d0dadbe8a2302177fcad504b9fb0e3"
 dependencies = [
  "refinery-core",
  "refinery-macros",
@@ -7171,11 +7134,10 @@ dependencies = [
 
 [[package]]
 name = "refinery-core"
-version = "0.9.1"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023a2a96d959c9b5b5da78e965bfdb1363b365bf5e84531a67d0eee827a702a3"
+checksum = "07f0a6b2d031aec7903f7ce81c723bbe7d3d8667441012b2a4388af0f3a70ef3"
 dependencies = [
- "async-trait",
  "cfg-if",
  "log",
  "regex",
@@ -7191,9 +7153,9 @@ dependencies = [
 
 [[package]]
 name = "refinery-macros"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c56c2e960c8e47c7c5c30ad334afea8b5502da796a59e34d640d6239d876d924"
+checksum = "623c53cdc704ababffe5361be8cb726f874fcd4e97b945741aa69b15d0406f36"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7451,14 +7413,14 @@ checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
 
 [[package]]
 name = "rusqlite"
-version = "0.38.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
+checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
 dependencies = [
  "bitflags 2.11.0",
  "fallible-iterator",
  "fallible-streaming-iterator",
- "hashlink 0.11.0",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
@@ -7621,8 +7583,8 @@ dependencies = [
 
 [[package]]
 name = "rw-stream-sink"
-version = "0.5.0"
-source = "git+https://github.com/sigp/rust-libp2p.git?rev=accba72bb4eafc692ac518339ef2c4080b6f8461#accba72bb4eafc692ac518339ef2c4080b6f8461"
+version = "0.6.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "pin-project",
@@ -7908,11 +7870,11 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
-version = "0.6.9"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -8161,7 +8123,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slashing_protection"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "eip_3076",
@@ -8181,7 +8143,7 @@ dependencies = [
 [[package]]
 name = "slot_clock"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "metrics",
  "parking_lot",
@@ -8347,7 +8309,7 @@ dependencies = [
 [[package]]
 name = "ssz_types"
 version = "0.14.1"
-source = "git+https://github.com/sigp/ssz_types?rev=8955d22edc7633f26fe3b5ac933facb5121d717a#8955d22edc7633f26fe3b5ac933facb5121d717a"
+source = "git+https://github.com/sigp/ssz_types?rev=043f8b94c381aba694ad645d34a04c1118d1c119#043f8b94c381aba694ad645d34a04c1118d1c119"
 dependencies = [
  "context_deserialize",
  "educe",
@@ -8370,7 +8332,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "state_processing"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "educe",
@@ -8477,7 +8439,7 @@ dependencies = [
 [[package]]
 name = "swap_or_not_shuffle"
 version = "0.2.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "alloy-primitives 1.5.7",
  "ethereum_hashing 0.8.0",
@@ -8591,9 +8553,9 @@ checksum = "c63f48baada5c52e65a29eef93ab4f8982681b67f9e8d29c7b05abcfec2b9ffe"
 [[package]]
 name = "task_executor"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
- "async-channel 1.9.0",
+ "async-channel",
  "futures",
  "metrics",
  "num_cpus",
@@ -8609,7 +8571,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -8862,46 +8824,26 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "0.8.23"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned",
- "toml_datetime 0.6.11",
- "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "1.0.0+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32c2555c699578a4f59f0cc68e5116c8d7cabbd45e1409b989d4be085b53f13e"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap 2.13.0",
- "serde",
+ "serde_core",
  "serde_spanned",
- "toml_datetime 0.6.11",
- "toml_write",
- "winnow",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -8911,25 +8853,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7193cbd0ce53dc966037f54351dbbcf0d5a642c7f0038c382ef9e677ce8c13f2"
 dependencies = [
  "indexmap 2.13.0",
- "toml_datetime 1.0.0+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
- "winnow",
+ "winnow 0.7.15",
 ]
 
 [[package]]
 name = "toml_parser"
-version = "1.0.9+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "702d4415e08923e7e1ef96cd5727c0dfed80b4d2fa25db9647fe5eb6f7c5a4c4"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow",
+ "winnow 1.0.5",
 ]
 
 [[package]]
-name = "toml_write"
-version = "0.1.2"
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
@@ -9146,7 +9088,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "types"
 version = "0.2.1"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "alloy-primitives 1.5.7",
  "alloy-rlp",
@@ -9345,7 +9287,7 @@ dependencies = [
 [[package]]
 name = "validator_dir"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "deposit_contract",
@@ -9362,7 +9304,7 @@ dependencies = [
 [[package]]
 name = "validator_metrics"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "metrics",
 ]
@@ -9370,7 +9312,7 @@ dependencies = [
 [[package]]
 name = "validator_services"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "beacon_node_fallback",
  "bls",
@@ -9398,7 +9340,7 @@ dependencies = [
 [[package]]
 name = "validator_store"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "bls",
  "builder_types",
@@ -10068,6 +10010,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
 name = "winreg"
 version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10180,7 +10128,7 @@ dependencies = [
 [[package]]
 name = "workspace_members"
 version = "0.1.0"
-source = "git+https://github.com/sigp/lighthouse?rev=a376defa30470923556d91bdeb15a802e297f31f#a376defa30470923556d91bdeb15a802e297f31f"
+source = "git+https://github.com/sigp/lighthouse?rev=a7de6b0aab1a71344316a50b74cc78fbe3a01d75#a7de6b0aab1a71344316a50b74cc78fbe3a01d75"
 dependencies = [
  "cargo_metadata",
  "quote",
