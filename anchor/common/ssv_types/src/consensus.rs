@@ -3764,6 +3764,46 @@ mod tests {
     }
 
     #[test]
+    fn do_validation_accepts_gloas_deposit_requests_but_rejects_legacy_deposits() {
+        let spec = gloas_scheduled_spec();
+        let slot = gloas_era_slot();
+        let mut block = BeaconBlockGloas::<MainnetEthSpec>::empty(&spec);
+        block.slot = slot;
+        let bid = &mut block.body.signed_execution_payload_bid.message;
+        bid.slot = slot;
+        bid.parent_block_root = block.parent_root;
+
+        block
+            .body
+            .parent_execution_requests
+            .deposits
+            .push(types::DepositRequest {
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::ZERO,
+                amount: 32_000_000_000,
+                signature: bls::SignatureBytes::empty(),
+                index: 0,
+            })
+            .unwrap();
+        let proposal = GloasProposalData {
+            block,
+            payload_root: Hash256::ZERO,
+        };
+        let our_value = proposer_consensus_data(slot, ForkName::Gloas, proposal.as_ssz_bytes());
+        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
+        validator.do_validation(&our_value, &our_value).unwrap();
+
+        // Lighthouse v8.3.0 encoded this same proposal with one additional legacy body deposit.
+        let bytes = include_bytes!("../testdata/gloas_proposal_one_legacy_deposit.ssz");
+        let value = proposer_consensus_data(slot, ForkName::Gloas, bytes.to_vec());
+        assert!(matches!(
+            validator.do_validation(&value, &our_value),
+            Err(DataValidationError::DecodeError(DecodeError::BytesInvalid(reason)))
+                if reason == "ProgressiveVariableList of 1 items exceeds maximum of 0"
+        ));
+    }
+
+    #[test]
     /// Tests that a value stamped Deneb at a Deneb-era duty slot passes `do_validation`
     /// with well-formed `FullBlockContents` bytes (preserving the blinded-then-contents
     /// fallback).
