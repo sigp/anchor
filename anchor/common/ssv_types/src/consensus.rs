@@ -415,10 +415,19 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
                         got: ForkName::from(value.version),
                     });
                 }
-                value
+                let aggregate = value
                     .version
                     .decode_aggregate_and_proof::<E>(&value.data_ssz)
                     .map_err(DataValidationError::ForkDecode)?;
+                // The duty validator signs the aggregate, but the beacon chain verifies the
+                // signature against the validator named by the inner aggregator index.
+                let duty_index = u64::from(our_value.duty.validator_index);
+                if expected >= ForkName::Gloas && aggregate.aggregator_index() != duty_index {
+                    return Err(DataValidationError::AggregatorIndexMismatch {
+                        expected: duty_index,
+                        got: aggregate.aggregator_index(),
+                    });
+                }
             }
             BEACON_ROLE_PROPOSER => {
                 self.validate_block_proposal(value)?;
@@ -554,6 +563,8 @@ pub enum DataValidationError {
         expected: ValidatorIndex,
         got: ValidatorIndex,
     },
+    #[error("wrong aggregate-and-proof aggregator index: expected {expected}, got {got}")]
+    AggregatorIndexMismatch { expected: u64, got: u64 },
     #[error("wrong data version: expected fork {expected:?}, got {got:?}")]
     VersionMismatch { expected: ForkName, got: ForkName },
     #[error("wrong block slot: expected {expected}, got {got}")]
@@ -4340,7 +4351,9 @@ mod tests {
     /// (EIP-7495), and the control shows the same bytes labelled `Gloas` are accepted, so the
     /// rejection can only come from the label.
     fn do_validation_rejects_pre_gloas_labelled_aggregate_at_gloas_slot() {
-        let bytes = gloas_shape_aggregate_and_proof().as_ssz_bytes();
+        let mut aggregate = gloas_shape_aggregate_and_proof();
+        aggregate.aggregator_index = 0; // Match the outer duty so only the fork label varies.
+        let bytes = aggregate.as_ssz_bytes();
         let our_value =
             aggregator_consensus_data(gloas_era_slot(), ForkName::Electra, bytes.clone());
         let (_dir, validator) =
@@ -4360,6 +4373,45 @@ mod tests {
             let result = validator.do_validation(&value, &our_value);
 
             assert_version_mismatch(result, ForkName::Gloas, label);
+        }
+    }
+
+    #[test]
+    fn do_validation_checks_aggregator_index_from_first_gloas_slot() {
+        let (_dir, validator) =
+            test_block_proposal_validator(Arc::new(gloas_scheduled_spec()), true);
+        let first_gloas_slot = gloas_era_slot();
+
+        // The last Fulu slot keeps its existing verdict even with different indices.
+        let mut fulu_aggregate = electra_shape_aggregate_and_proof();
+        fulu_aggregate.aggregator_index = 42;
+        let mut fulu_value = aggregator_consensus_data(
+            first_gloas_slot - 1,
+            ForkName::Fulu,
+            fulu_aggregate.as_ssz_bytes(),
+        );
+        fulu_value.duty.validator_index = ValidatorIndex(41);
+        validator.do_validation(&fulu_value, &fulu_value).unwrap();
+
+        for slot in [first_gloas_slot, first_gloas_slot + 1] {
+            let mut aggregate = gloas_shape_aggregate_and_proof();
+            aggregate.aggregator_index = 41;
+            let mut our_value =
+                aggregator_consensus_data(slot, ForkName::Gloas, aggregate.as_ssz_bytes());
+            our_value.duty.validator_index = ValidatorIndex(41);
+            validator.do_validation(&our_value, &our_value).unwrap();
+
+            // Only the proposed AggregateAndProof index changes.
+            aggregate.aggregator_index = 42;
+            let mut value = our_value.clone();
+            value.data_ssz = VariableList::new(aggregate.as_ssz_bytes()).unwrap();
+            assert!(matches!(
+                validator.do_validation(&value, &our_value),
+                Err(DataValidationError::AggregatorIndexMismatch {
+                    expected: 41,
+                    got: 42,
+                })
+            ));
         }
     }
 
