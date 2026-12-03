@@ -8,6 +8,7 @@ use ssv_types::{
     CommitteeInfo, IndexSet, OperatorId, Round, Slot, VariableList,
     consensus::{QbftMessage, QbftMessageType},
     message::SignedSSVMessage,
+    msgid::Role,
     quorum_size,
 };
 use ssz::Decode;
@@ -301,16 +302,11 @@ pub(crate) fn validate_qbft_logic(
         }
     }
 
-    // Rule: Round must be within allowed spread from current time
-    if signers.len() == 1 {
-        validate_round_in_allowed_spread(consensus_message, validation_context)?;
-    }
-
     Ok(())
 }
 
-// Define constants to match the Go implementation
-const MAX_ALLOWED_ROUNDS_FUTURE: u64 = 3;
+const ALLOWED_ROUNDS_IN_PAST: u64 = 2;
+const ALLOWED_ROUNDS_IN_FUTURE: u64 = 1;
 
 /// Determines the leader for a given height and round using round robin
 fn round_robin_proposer(
@@ -349,25 +345,42 @@ fn round_robin_proposer(
 fn validate_round_in_allowed_spread(
     consensus_message: &QbftMessage,
     validation_context: &ValidationContext<impl SlotClock>,
+    slot: Slot,
 ) -> Result<(), ValidationFailure> {
-    // Get the slot
-    let slot = Slot::new(consensus_message.height);
-    let slot_start_time = slot_start_time(slot, validation_context.slot_clock.clone())
-        .map_err(|_| ValidationFailure::SlotStartTimeNotFound { slot })?;
-
-    let (since_slot_start, estimated_round) = if validation_context.received_at > slot_start_time {
-        let duration = validation_context
-            .received_at
-            .duration_since(slot_start_time)
-            .unwrap_or_default();
-        (duration, current_estimated_round(duration))
-    } else {
-        (Duration::from_secs(0), FIRST_ROUND.into())
+    let head_start_intervals = match validation_context.role {
+        Role::Committee => 1,
+        Role::Aggregator | Role::SyncCommittee | Role::AggregatorCommittee => 2,
+        // Proposer rounds are timed from local round entry and cannot be estimated from the slot.
+        Role::Proposer
+        | Role::ValidatorRegistration
+        | Role::VoluntaryExit
+        | Role::PTCAttester
+        | Role::ProposerPreferences => return Ok(()),
     };
 
-    let lowest_allowed = FIRST_ROUND;
+    let slot_start_time = slot_start_time(slot, validation_context.slot_clock.clone())
+        .map_err(|_| ValidationFailure::SlotStartTimeNotFound { slot })?;
+    let since_slot_start = validation_context
+        .received_at
+        .duration_since(slot_start_time)
+        .unwrap_or_default();
+
+    // Match Go's interval and choose the fork by duty slot, including for late Fulu messages.
+    let epoch = slot.epoch(validation_context.slots_per_epoch);
+    let gloas = validation_context
+        .spec
+        .fork_name_at_epoch(epoch)
+        .gloas_enabled();
+    let intervals_per_slot = if gloas { 4 } else { 3 };
+    let head_start =
+        validation_context.slot_clock.slot_duration() / intervals_per_slot * head_start_intervals;
+    let estimated_round = current_estimated_round(since_slot_start.saturating_sub(head_start));
+
+    let lowest_allowed = u64::from(estimated_round)
+        .saturating_sub(ALLOWED_ROUNDS_IN_PAST)
+        .max(FIRST_ROUND);
     let highest_allowed =
-        (estimated_round + MAX_ALLOWED_ROUNDS_FUTURE).ok_or(ValidationFailure::RoundOverflow)?;
+        (estimated_round + ALLOWED_ROUNDS_IN_FUTURE).ok_or(ValidationFailure::RoundOverflow)?;
 
     // Check if the round is within allowed spread
     if consensus_message.round < lowest_allowed || consensus_message.round > highest_allowed.into()
@@ -392,11 +405,11 @@ const QUICK_TIMEOUT_THRESHOLD: u64 = 8;
 const QUICK_TIMEOUT: Duration = Duration::from_secs(2);
 const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Calculates the current estimated round based on time since slot start,
+/// Calculates the current estimated round based on time since the role's head start,
 /// using quick timeouts for early rounds and slow timeouts for later rounds
-fn current_estimated_round(since_slot_start: Duration) -> Round {
+fn current_estimated_round(since_head_start: Duration) -> Round {
     // Calculate quick round delta
-    let delta_quick = since_slot_start.as_secs() / QUICK_TIMEOUT.as_secs();
+    let delta_quick = since_head_start.as_secs() / QUICK_TIMEOUT.as_secs();
 
     // Calculate the current round assuming quick timeouts
     let current_quick_round = FIRST_ROUND + delta_quick;
@@ -409,7 +422,7 @@ fn current_estimated_round(since_slot_start: Duration) -> Round {
     // Otherwise we're in the slow phase
     // Calculate how much time has passed since we entered the slow phase
     let time_in_quick_phase = QUICK_TIMEOUT * QUICK_TIMEOUT_THRESHOLD as u32;
-    let since_first_slow_round = since_slot_start.saturating_sub(time_in_quick_phase);
+    let since_first_slow_round = since_head_start.saturating_sub(time_in_quick_phase);
 
     // Calculate how many slow rounds have passed
     let delta_slow = since_first_slow_round.as_secs() / SLOW_TIMEOUT.as_secs();
@@ -459,6 +472,11 @@ pub(crate) fn validate_qbft_message_by_duty_logic(
     // - duty's starting slot + 34 (committee and aggregation)
     // - duty's starting slot + 3 (other types)
     validate_slot_time(msg_slot, validation_context)?;
+
+    // Match Go's check order so expired traffic retains its slot-time verdict.
+    if signed_ssv_message.operator_ids().len() == 1 {
+        validate_round_in_allowed_spread(consensus_message, validation_context, msg_slot)?;
+    }
 
     // Rule: valid number of duties per epoch
     for &signer in signed_ssv_message.operator_ids() {
@@ -538,6 +556,151 @@ mod tests {
             DomainType::default(),
             "testing",
         ))
+    }
+
+    fn validate_signed_commit_at(
+        role: Role,
+        height: u64,
+        elapsed_ms: u64,
+        round: u64,
+        gloas_epoch: Option<u64>,
+        signer_count: u64,
+    ) -> Result<ValidatedSSVMessage, ValidationFailure> {
+        let committee_info = create_committee_info(FOUR_NODE_COMMITTEE);
+        let signers: Vec<_> = (1..=signer_count).map(OperatorId).collect();
+        let (private_keys, public_keys): (Vec<_>, Vec<_>) =
+            signers.iter().map(|_| generate_test_key_pair()).unzip();
+        let operator_pub_keys =
+            create_operator_pub_keys(committee_info.committee_members.clone(), public_keys);
+
+        let mut message = QbftMessageBuilder::new(role, QbftMessageType::Commit)
+            .with_height(height)
+            .with_round(round)
+            .build();
+        let full_data = if signer_count == 1 {
+            vec![]
+        } else {
+            let full_data = vec![1];
+            message.root = Hash256::from(hash_data(&full_data));
+            full_data
+        };
+        let signed_message =
+            create_signed_consensus_message(message, signers, full_data, private_keys);
+
+        let slot_clock =
+            ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12));
+        slot_clock.set_slot(height);
+        slot_clock.advance_time(Duration::from_millis(elapsed_ms));
+        let fork_schedule = if role == Role::AggregatorCommittee {
+            crate::tests::generate_fork_schedule(Fork::Boole)
+        } else {
+            generate_fork_schedule()
+        };
+        let context = ValidationContext {
+            signed_ssv_message: &signed_message,
+            committee_info: &committee_info,
+            role,
+            received_at: UNIX_EPOCH + slot_clock.now_duration().unwrap(),
+            slots_per_epoch: 32,
+            epochs_per_sync_committee_period: 256,
+            sync_committee_size: 512,
+            slot_clock,
+            operator_pub_keys: &operator_pub_keys,
+            fork_schedule,
+            spec: spec_with_gloas(gloas_epoch),
+        };
+
+        validate_ssv_message(
+            context,
+            &mut DutyState::new(64),
+            Arc::new(MockDutiesProvider::default()),
+        )
+    }
+
+    fn assert_round_spread_ignored(result: Result<ValidatedSSVMessage, ValidationFailure>) {
+        assert_validation_error(
+            result,
+            |failure| {
+                matches!(
+                    failure,
+                    ValidationFailure::EstimatedRoundNotInAllowedSpread { .. }
+                ) && crate::MessageAcceptance::from(failure) == crate::MessageAcceptance::Ignore
+            },
+            "round spread classified as Ignore",
+        );
+    }
+
+    #[test]
+    fn round_spread_admits_only_the_inclusive_go_window() {
+        // At +9.5s in Gloas, the committee's 3s head start leaves 6.5s of round time.
+        // This is round 4, allowing rounds 2 through 5 inclusive.
+        for (round, accepted) in [(1, false), (2, true), (5, true), (6, false)] {
+            let result = validate_signed_commit_at(Role::Committee, 32, 9_500, round, Some(1), 1);
+            if accepted {
+                assert_qbft_message_accepted(result, &format!("round {round} is in [2, 5]"));
+            } else {
+                assert_round_spread_ignored(result);
+            }
+        }
+    }
+
+    #[test]
+    fn round_spread_uses_the_duty_slot_fork_after_activation() {
+        // Slot 31 is Fulu, even though the message arrives during slot 32 at +13.5s.
+        // With the Fulu head start round 3 just fits. A Gloas estimate would exclude it.
+        let result = validate_signed_commit_at(Role::Committee, 31, 13_500, 3, Some(1), 1);
+        assert_qbft_message_accepted(result, "round 3 is in the Fulu window");
+    }
+
+    #[test]
+    fn round_spread_uses_two_intervals_for_aggregation_and_contribution() {
+        for role in [
+            Role::Aggregator,
+            Role::SyncCommittee,
+            Role::AggregatorCommittee,
+        ] {
+            for (gloas_epoch, round_two_ms) in [(None, 10_000), (Some(1), 8_000)] {
+                let before =
+                    validate_signed_commit_at(role, 32, round_two_ms - 1, 3, gloas_epoch, 1);
+                assert_round_spread_ignored(before);
+
+                let at = validate_signed_commit_at(role, 32, round_two_ms, 3, gloas_epoch, 1);
+                assert_qbft_message_accepted(at, "round 3 is in [1, 3] as round 2 begins");
+            }
+        }
+    }
+
+    #[test]
+    fn round_spread_respects_the_head_start_and_shifted_slow_round() {
+        let before_head_start =
+            validate_signed_commit_at(Role::Committee, 32, 1_500, 2, Some(1), 1);
+        assert_qbft_message_accepted(before_head_start, "round 2 is in [1, 2]");
+
+        let before_slow_round =
+            validate_signed_commit_at(Role::Committee, 32, 18_999, 6, Some(1), 1);
+        assert_qbft_message_accepted(before_slow_round, "round 6 is in [6, 9]");
+
+        let at_slow_round = validate_signed_commit_at(Role::Committee, 32, 19_000, 6, Some(1), 1);
+        assert_round_spread_ignored(at_slow_round);
+    }
+
+    #[test]
+    fn round_spread_exempts_proposer_and_decided_commits() {
+        let proposer = validate_signed_commit_at(Role::Proposer, 32, 9_500, 1, Some(1), 1);
+        assert_qbft_message_accepted(proposer, "proposer round 1 bypasses the spread");
+
+        let decided = validate_signed_commit_at(Role::Committee, 32, 9_500, 1, Some(1), 3);
+        assert_qbft_message_accepted(decided, "signed quorum commit bypasses the spread");
+    }
+
+    #[test]
+    fn round_spread_preserves_expired_committee_slot_verdict() {
+        let result = validate_signed_commit_at(Role::Committee, 32, 420_000, 1, Some(1), 1);
+        assert_validation_error(
+            result,
+            |failure| matches!(failure, LateSlotMessage { .. }),
+            "LateSlotMessage precedes round spread",
+        );
     }
 
     // ---------------------------------------------------------------------
