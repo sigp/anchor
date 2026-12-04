@@ -120,6 +120,9 @@ pub enum ValidationFailure {
     /// for slot-based validation.
     UnknownMessageSlot,
     NonExistentCommitteeID,
+    /// A committee role's message ID has nonzero bytes before the committee ID. Ignored, as in
+    /// go-ssv, while older nodes still relay such messages.
+    MsgIDPadding,
     RoundTooHigh,
     ValidatorIndexMismatch,
     NoDuty,
@@ -275,6 +278,7 @@ impl From<&ValidationFailure> for MessageAcceptance {
             | ValidationFailure::PubSubDataTooBig(_)
             | ValidationFailure::IncorrectTopic
             | ValidationFailure::NonExistentCommitteeID
+            | ValidationFailure::MsgIDPadding
             | ValidationFailure::RoundTooHigh
             | ValidationFailure::RoundOverflow
             | ValidationFailure::ValidatorIndexMismatch
@@ -444,11 +448,12 @@ fn validate_structure_and_role(
     signed_ssv_message
         .validate()
         .map_err(ValidationFailure::from)?;
-    signed_ssv_message
-        .ssv_message()
-        .msg_id()
-        .role()
-        .ok_or(ValidationFailure::InvalidRole)
+    let msg_id = signed_ssv_message.ssv_message().msg_id();
+    let role = msg_id.role().ok_or(ValidationFailure::InvalidRole)?;
+    if role.is_committee_role() && !msg_id.has_zero_committee_padding() {
+        return Err(ValidationFailure::MsgIDPadding);
+    }
+    Ok(role)
 }
 
 impl<S: SlotClock + 'static, D: DutiesProvider> Validator<S, D> {
@@ -1387,7 +1392,7 @@ mod tests {
     use bls::{Hash256, PublicKeyBytes, Signature};
     use database::{
         NetworkDatabase, PendingStateUpdates,
-        test_utils::{TEST_NETWORK, commit_and_publish, generators},
+        test_utils::{InMemoryTestFixture, TEST_NETWORK, commit_and_publish, generators},
     };
     use duties_tracker::{DutiesProvider, DutyAssignment};
     use fork::{Fork, ForkLifecycle};
@@ -1502,8 +1507,12 @@ mod tests {
 
     #[test]
     fn validate_outbound_rejects_duplicate_signers() {
-        let qbft_message =
-            QbftMessageBuilder::new(Role::Committee, QbftMessageType::Proposal).build();
+        // Nonzero padding does not hide the duplicate signer.
+        let mut padded_message_id: [u8; 56] = committee_message_id(Role::Committee).into();
+        padded_message_id[8] = 1;
+        let qbft_message = QbftMessageBuilder::new(Role::Committee, QbftMessageType::Proposal)
+            .with_identifier(MessageId::from(padded_message_id))
+            .build();
         let mut signed_message =
             create_signed_consensus_message(qbft_message, vec![OperatorId(1)], vec![], vec![]);
         signed_message
@@ -1520,6 +1529,8 @@ mod tests {
     fn validate_outbound_rejects_invalid_role() {
         let mut invalid_message_id = [0u8; 56];
         invalid_message_id[4] = u8::MAX;
+        // Nonzero padding does not hide the invalid role.
+        invalid_message_id[8] = 1;
         let invalid_message_id = MessageId::from(invalid_message_id);
         let qbft_message = QbftMessageBuilder::new(Role::Committee, QbftMessageType::Proposal)
             .with_identifier(invalid_message_id.clone())
@@ -1533,6 +1544,193 @@ mod tests {
         assert_eq!(
             validate_outbound(&signed_message.as_ssz_bytes()),
             Err(ValidationFailure::InvalidRole)
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Committee message ID padding tests
+    // ---------------------------------------------------------------------
+
+    const COMMITTEE_ROLES: [Role; 2] = [Role::Committee, Role::AggregatorCommittee];
+    const PADDING_TEST_SLOT: u64 = 42;
+
+    /// Committee message ID with zero padding. The committee ID is nonzero so a check that
+    /// reads the committee ID bytes instead of the padding fails the accept case.
+    fn committee_message_id(role: Role) -> MessageId {
+        MessageId::new(
+            &DomainType([0, 0, 0, 1]),
+            role,
+            &DutyExecutor::Committee(CommitteeId([0x11; 32])),
+        )
+    }
+
+    /// Signed QBFT proposal at `PADDING_TEST_SLOT` identified by `message_id`.
+    fn signed_proposal_with_id(message_id: MessageId) -> SignedSSVMessage {
+        let qbft_message = QbftMessageBuilder::new(Role::Committee, QbftMessageType::Proposal)
+            .with_identifier(message_id)
+            .with_height(PADDING_TEST_SLOT)
+            .build();
+        create_signed_consensus_message(qbft_message, vec![OperatorId(1)], vec![], vec![])
+    }
+
+    #[test]
+    fn validate_outbound_accepts_committee_id_with_zero_padding() {
+        for role in COMMITTEE_ROLES {
+            let signed_message = signed_proposal_with_id(committee_message_id(role));
+
+            assert_eq!(
+                validate_outbound(&signed_message.as_ssz_bytes()),
+                Ok(Slot::new(PADDING_TEST_SLOT)),
+                "{role:?} ID with zero padding must pass"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_outbound_rejects_committee_id_with_nonzero_padding() {
+        for role in COMMITTEE_ROLES {
+            for msg_type in [
+                MsgType::SSVConsensusMsgType,
+                MsgType::SSVPartialSignatureMsgType,
+            ] {
+                // First and last padding byte.
+                for index in [8, 23] {
+                    let mut padded_message_id: [u8; 56] = committee_message_id(role).into();
+                    padded_message_id[index] = 1;
+                    // The body is deliberately undecodable, so this also shows the padding
+                    // verdict comes before the body is decoded.
+                    let signed_message = signed_test_message(
+                        msg_type,
+                        MessageId::from(padded_message_id),
+                        vec![0x01],
+                    );
+
+                    assert_eq!(
+                        validate_outbound(&signed_message.as_ssz_bytes()),
+                        Err(ValidationFailure::MsgIDPadding),
+                        "{role:?} {msg_type:?} ID with padding byte {index} set must fail"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bytes [8..24] of a validator-scoped ID are the start of the BLS public key, not padding.
+    #[test]
+    fn validate_outbound_accepts_validator_id_with_nonzero_public_key_prefix() {
+        let public_key = PublicKeyBytes::deserialize(&[0xAB; 48])
+            .expect("48 bytes should deserialize into PublicKeyBytes");
+        let message_id = MessageId::new(
+            &DomainType([0, 0, 0, 1]),
+            Role::Proposer,
+            &DutyExecutor::Validator(public_key),
+        );
+        let signed_message = signed_proposal_with_id(message_id);
+
+        assert_eq!(
+            validate_outbound(&signed_message.as_ssz_bytes()),
+            Ok(Slot::new(PADDING_TEST_SLOT))
+        );
+    }
+
+    /// Test that `MsgIDPadding` maps to `Ignore`.
+    /// The acceptance mapping falls back to `Reject` for unlisted failures, so a missing
+    /// entry would silently penalize the relaying peer.
+    #[test]
+    fn msg_id_padding_maps_to_ignore() {
+        assert_eq!(
+            MessageAcceptance::from(&ValidationFailure::MsgIDPadding),
+            MessageAcceptance::Ignore,
+            "nonzero committee padding (MsgIDPadding) must classify as Ignore, not Reject."
+        );
+    }
+
+    /// Inbound counterpart of the outbound tests above, through the real gossip entry point.
+    /// A padded committee ID is ignored before any per-ID state exists, while the same ID with
+    /// zero padding and a validator-scoped ID both continue into normal validation.
+    #[tokio::test]
+    async fn validate_ignores_padded_committee_id_without_creating_duty_state() {
+        // Arrange: a validator over a network state holding one committee (operators 1 to 4).
+        let fixture = InMemoryTestFixture::new();
+        let runtime = TestRuntime::default();
+        let clock = ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12));
+        let spec = spec_with_gloas(None);
+        let fork_schedule = generate_fork_schedule(fork::Fork::Boole);
+        let (_lifecycle_tx, lifecycle_rx) = watch::channel(ForkLifecycle::Normal {
+            current: fork_schedule.active_fork_config(Epoch::new(0)).clone(),
+        });
+        let (subnet_service, _topic_events) = start_subnet_service::<_, MainnetEthSpec>(
+            fixture.db.watch(),
+            false,
+            true,
+            &runtime.task_executor,
+            clock.clone(),
+            spec.clone(),
+            fork_schedule.clone(),
+            lifecycle_rx,
+        );
+        let validator = Validator::new(
+            fixture.db.watch(),
+            32,  // slots per epoch
+            256, // epochs per sync committee period
+            512, // sync committee size
+            Arc::new(MockDutiesProvider::default()),
+            clock,
+            subnet_service,
+            fork_schedule,
+            spec,
+            &runtime.task_executor,
+        );
+        let registered_message_id = MessageId::new(
+            &DomainType([0, 0, 0, 1]),
+            Role::Committee,
+            &DutyExecutor::Committee(fixture.cluster.committee_id()),
+        );
+        let mut padded_message_id: [u8; 56] = registered_message_id.clone().into();
+        padded_message_id[8] = 1;
+        let validate = |message_id: MessageId| {
+            validator.validate(
+                &signed_proposal_with_id(message_id).as_ssz_bytes(),
+                &TopicContext::SkipValidation,
+                test_peer(),
+            )
+        };
+
+        // Act: the registered committee's ID with one padding byte set.
+        let padded = validate(MessageId::from(padded_message_id));
+
+        // Assert: ignored, and no duty state was created for the padded ID.
+        assert_eq!(
+            padded.as_result().err(),
+            Some(&ValidationFailure::MsgIDPadding)
+        );
+        assert_eq!(MessageAcceptance::from(&padded), MessageAcceptance::Ignore);
+        assert!(validator.duty_state_map.is_empty());
+
+        // Act: the same message with zero padding.
+        let unpadded = validate(registered_message_id);
+
+        // Assert: it passes the padding rule and the committee lookup, so duty state now exists.
+        // Which later check fails is not this test's concern.
+        assert_ne!(
+            unpadded.as_result().err(),
+            Some(&ValidationFailure::MsgIDPadding)
+        );
+        assert_eq!(validator.duty_state_map.len(), 1);
+
+        // Act: a validator-scoped ID whose public key has nonzero bytes in [8..24].
+        let public_key = PublicKeyBytes::deserialize(&[0xAB; 48])
+            .expect("48 bytes should deserialize into PublicKeyBytes");
+        let unknown_validator = validate(MessageId::new(
+            &DomainType([0, 0, 0, 1]),
+            Role::Proposer,
+            &DutyExecutor::Validator(public_key),
+        ));
+
+        // Assert: it passes the padding rule and reaches the validator lookup.
+        assert_eq!(
+            unknown_validator.as_result().err(),
+            Some(&ValidationFailure::UnknownValidator)
         );
     }
 
