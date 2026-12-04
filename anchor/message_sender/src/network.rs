@@ -172,6 +172,11 @@ impl<S: SlotClock + 'static> NetworkMessageSender<S> {
 
         match self.network_tx.try_send((topic.clone(), message_bytes)) {
             Ok(_) => {
+                // Recorded when queued, not when gossipsub publishes. If the publish then finds
+                // no peers on the topic, the message never leaves but stays recorded, so a
+                // decided commit with the same signers that a peer delivers later is ignored
+                // and not forwarded. go-ssv has the same outcome: go-libp2p-pubsub marks a local
+                // message seen and runs the validator on it before it looks for peers.
                 self.outbound_recorder.record_outbound(&message);
                 trace!(?subnet, %topic, "Successfully sent message to network")
             }

@@ -260,6 +260,11 @@ impl OperatorState {
     /// If a state already exists and the incoming consensus round is higher,
     /// it replaces the state with a new one. Otherwise, it creates a new state
     /// if none exists for that slot.
+    ///
+    /// A single-signer message for a round below the state's round is not recorded, because
+    /// the state counts the signer's messages for its current round only. Validation stops
+    /// such a message from a peer before it gets here (`RoundAlreadyAdvanced`), but this node's
+    /// own messages are recorded without validation and can be recorded out of order.
     fn update(
         &mut self,
         signed_ssv_message: &SignedSSVMessage,
@@ -273,6 +278,10 @@ impl OperatorState {
             if consensus_message.round > signer_state.round {
                 let signer_state = SignerState::new(*msg_slot, consensus_message.round);
                 self.set_signer_state(msg_slot, signer_state)
+            } else if consensus_message.round < signer_state.round
+                && signed_ssv_message.operator_ids().len() == 1
+            {
+                return;
             } else {
                 signer_state
             }
@@ -1139,6 +1148,62 @@ mod tests {
         assert_duplicated_message(
             consensus_limit_verdict(&mut duty_state, &round_change, &peer_a),
             "round-2 round change repeated by the peer that delivered it",
+        );
+    }
+
+    /// Own publishes are recorded without validation and can be recorded out of order, so a
+    /// round-1 prepare can follow the same signer's round-2 round change. It must not be
+    /// counted as the round-2 prepare.
+    #[test]
+    fn test_own_lower_round_message_not_counted_in_higher_round_state() {
+        // Arrange: this node published the signer's round-2 round change first.
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let peer = PeerId::random();
+        let next_round = FIRST_ROUND + 1;
+        let round_change = consensus_message(QbftMessageType::RoundChange, next_round, &[SIGNER]);
+        let first_round_prepare =
+            consensus_message(QbftMessageType::Prepare, FIRST_ROUND, &[SIGNER]);
+        let next_round_prepare = consensus_message(QbftMessageType::Prepare, next_round, &[SIGNER]);
+        record_consensus(&mut duty_state, &round_change, None);
+
+        // Act: the round-1 prepare it published earlier is recorded late.
+        record_consensus(&mut duty_state, &first_round_prepare, None);
+
+        // Assert: the state stays in round 2 and still admits its first round-2 prepare.
+        assert_eq!(signer_state(&mut duty_state, SIGNER).round, next_round);
+        assert_eq!(
+            consensus_limit_verdict(&mut duty_state, &next_round_prepare, &peer),
+            Ok(()),
+            "round-2 prepare after an own round-1 prepare recorded late"
+        );
+        // Self-check: the round-2 state was kept, not replaced by an empty one.
+        assert_relayed_duplicate(
+            consensus_limit_verdict(&mut duty_state, &round_change, &peer),
+            "own round-2 round change relayed back by a peer",
+        );
+    }
+
+    /// A decided commit records its signer set, not a counter, so it is recorded even when the
+    /// signer's state is already in a later round.
+    #[test]
+    fn test_lower_round_decided_commit_still_records_its_signers() {
+        // Arrange: the signer's round-2 round change created its round-2 state.
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let peer = PeerId::random();
+        let next_round = FIRST_ROUND + 1;
+        let round_change = consensus_message(QbftMessageType::RoundChange, next_round, &[SIGNER]);
+        let decided = consensus_message(QbftMessageType::Commit, FIRST_ROUND, &DECIDED_SIGNERS);
+        record_consensus(&mut duty_state, &round_change, Some(peer));
+
+        // Act: a round-1 decided commit that includes the signer arrives afterwards.
+        record_consensus(&mut duty_state, &decided, Some(peer));
+
+        // Assert: the round-2 state holds the signer set, so a repeat of it reads as a repeat.
+        let state = signer_state(&mut duty_state, SIGNER);
+        assert_eq!(state.round, next_round);
+        assert!(
+            state.has_seen_signers(&DECIDED_SIGNERS),
+            "round-1 decided commit not recorded in the round-2 state"
         );
     }
 
