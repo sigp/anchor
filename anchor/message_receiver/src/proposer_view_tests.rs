@@ -439,7 +439,7 @@ async fn test_proposer_preferences_local_positive_reaches_collector_despite_http
     // Act: the unchanged registry is complete, but schedule A assigns Y at X's preference slot.
     assert!(matches!(
         validator
-            .validate(&ignored.as_ssz_bytes(), &context)
+            .validate(&ignored.as_ssz_bytes(), &context, PeerId::random())
             .as_result(),
         Err(ValidationFailure::NoDuty)
     ));

@@ -80,7 +80,11 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
                 let span = debug_span!("message_receiver", msg=%message_id);
                 let _enter = span.enter();
 
-                let result = receiver.validator.validate(&message.data, &topic_context);
+                let result = receiver.validator.validate(
+                    &message.data,
+                    &topic_context,
+                    propagation_source,
+                );
 
                 let mut action = MessageAcceptance::from(&result);
 
@@ -112,6 +116,7 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
                     ValidationResult::Success(message) => message,
                     ValidationResult::PreDecodeFailure(failure) => {
                         debug!(
+                            peer_id = %propagation_source,
                             msg = hex::encode(&message.data),
                             ?failure,
                             "Validation failure"
@@ -119,7 +124,7 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
                         return
                     }
                     ValidationResult::PostDecodeFailure(failure, msg) => {
-                        debug!(%msg, ?failure, "Validation failure");
+                        debug!(peer_id = %propagation_source, %msg, ?failure, "Validation failure");
                         return
                     }
                 };

@@ -1,15 +1,11 @@
 use ssv_types::{
-    consensus::QbftMessageType,
-    message::SignedSSVMessage,
-    partial_sig::{PartialSignatureKind, PartialSignatureMessages},
+    consensus::QbftMessageType, message::SignedSSVMessage, partial_sig::PartialSignatureKind,
 };
-
-use crate::ValidationFailure;
 
 const MAX_MESSAGES_PER_ROUND: u8 = 1;
 
 /// MessageCounts tracks different types of message counts per slot
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MessageCounts {
     pub(crate) pre_consensus: u8,
     pub(crate) proposal: u8,
@@ -20,47 +16,38 @@ pub(crate) struct MessageCounts {
 }
 
 impl MessageCounts {
-    /// Validates if the message type exceeds the allowed limits
-    pub fn validate_consensus_message_limits(
+    /// Names the consensus message type whose per-round limit these counts already reached,
+    /// if `msg_type` is that type.
+    pub fn consensus_limit_reached(
         &self,
         signed_message: &SignedSSVMessage,
         msg_type: QbftMessageType,
-    ) -> Result<(), ValidationFailure> {
+    ) -> Option<&'static str> {
         match msg_type {
             QbftMessageType::Proposal if self.proposal >= MAX_MESSAGES_PER_ROUND => {
-                Err(ValidationFailure::DuplicatedMessage {
-                    got: format!("proposal, having {self:?}"),
-                })
+                Some("proposal")
             }
-            QbftMessageType::Prepare if self.prepare >= MAX_MESSAGES_PER_ROUND => {
-                Err(ValidationFailure::DuplicatedMessage {
-                    got: format!("prepare, having {self:?}"),
-                })
-            }
+            QbftMessageType::Prepare if self.prepare >= MAX_MESSAGES_PER_ROUND => Some("prepare"),
             QbftMessageType::Commit
                 if signed_message.operator_ids().len() == 1
                     && self.commit >= MAX_MESSAGES_PER_ROUND =>
             {
-                Err(ValidationFailure::DuplicatedMessage {
-                    got: format!("commit, having {self:?}"),
-                })
+                Some("commit")
             }
             QbftMessageType::RoundChange if self.round_change >= MAX_MESSAGES_PER_ROUND => {
-                Err(ValidationFailure::DuplicatedMessage {
-                    got: format!("round change, having {self:?}"),
-                })
+                Some("round change")
             }
-            _ => Ok(()),
+            _ => None,
         }
     }
 
-    /// Validates if the provided partial signature message exceeds the set limits.
-    /// Returns an error if the message type exceeds its respective count limit.
-    pub fn validate_partial_signature_message(
+    /// Names the partial signature phase whose limit these counts already reached, if `kind`
+    /// belongs to that phase.
+    pub fn partial_signature_limit_reached(
         &self,
-        messages: &PartialSignatureMessages,
-    ) -> Result<(), ValidationFailure> {
-        match messages.kind {
+        kind: PartialSignatureKind,
+    ) -> Option<&'static str> {
+        match kind {
             PartialSignatureKind::RandaoPartialSig
             | PartialSignatureKind::SelectionProofPartialSig
             | PartialSignatureKind::ContributionProofs
@@ -68,40 +55,30 @@ impl MessageCounts {
             | PartialSignatureKind::VoluntaryExit
             | PartialSignatureKind::AggregatorCommitteePartialSig
             | PartialSignatureKind::PTCAttester => {
-                if self.pre_consensus >= MAX_MESSAGES_PER_ROUND {
-                    return Err(ValidationFailure::InvalidPartialSignatureTypeCount {
-                        got: format!("pre-consensus, having {self:?}"),
-                    });
-                }
+                (self.pre_consensus >= MAX_MESSAGES_PER_ROUND).then_some("pre-consensus")
             }
             PartialSignatureKind::PostConsensus => {
-                if self.post_consensus >= MAX_MESSAGES_PER_ROUND {
-                    return Err(ValidationFailure::InvalidPartialSignatureTypeCount {
-                        got: format!("post-consensus, having {self:?}"),
-                    });
-                }
+                (self.post_consensus >= MAX_MESSAGES_PER_ROUND).then_some("post-consensus")
             }
             // ProposerPreferences and RequestAuth do not use the shared pre_consensus round
             // cap: each has its own distinct-signing-root budget on `SignerState` instead
-            PartialSignatureKind::ProposerPreferences | PartialSignatureKind::RequestAuth => {}
+            PartialSignatureKind::ProposerPreferences | PartialSignatureKind::RequestAuth => None,
         }
-
-        Ok(())
     }
 
     pub fn record_consensus_message(&mut self, msg_type: QbftMessageType, signer_count: usize) {
         // Increment the appropriate message counter
         match msg_type {
-            QbftMessageType::Proposal => self.proposal += 1,
-            QbftMessageType::Prepare => self.prepare += 1,
+            QbftMessageType::Proposal => self.proposal = self.proposal.saturating_add(1),
+            QbftMessageType::Prepare => self.prepare = self.prepare.saturating_add(1),
             QbftMessageType::Commit => {
                 // Commit messages with more than one signer (also known as Decided messages) are
                 // not counted
                 if signer_count == 1 {
-                    self.commit += 1;
+                    self.commit = self.commit.saturating_add(1);
                 }
             }
-            QbftMessageType::RoundChange => self.round_change += 1,
+            QbftMessageType::RoundChange => self.round_change = self.round_change.saturating_add(1),
         }
     }
 
@@ -114,8 +91,12 @@ impl MessageCounts {
             | PartialSignatureKind::ValidatorRegistration
             | PartialSignatureKind::VoluntaryExit
             | PartialSignatureKind::AggregatorCommitteePartialSig
-            | PartialSignatureKind::PTCAttester => self.pre_consensus += 1,
-            PartialSignatureKind::PostConsensus => self.post_consensus += 1,
+            | PartialSignatureKind::PTCAttester => {
+                self.pre_consensus = self.pre_consensus.saturating_add(1)
+            }
+            PartialSignatureKind::PostConsensus => {
+                self.post_consensus = self.post_consensus.saturating_add(1)
+            }
             // ProposerPreferences and RequestAuth are tracked per signing-root on
             // `SignerState`, not via a shared counter.
             PartialSignatureKind::ProposerPreferences | PartialSignatureKind::RequestAuth => {}

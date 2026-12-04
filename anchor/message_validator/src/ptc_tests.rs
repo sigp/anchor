@@ -33,7 +33,7 @@ use crate::{
     MessageAcceptance,
     tests::{
         MockDutiesProvider, four_node_committee_and_keypair, generate_fork_schedule,
-        spec_with_gloas,
+        spec_with_gloas, test_peer,
     },
 };
 
@@ -52,6 +52,7 @@ fn context<'a>(
         signed_ssv_message: message,
         committee_info: committee,
         role: Role::PTCAttester,
+        received_from: test_peer(),
         received_at: now,
         slots_per_epoch: SLOTS_PER_EPOCH,
         epochs_per_sync_committee_period: 256,

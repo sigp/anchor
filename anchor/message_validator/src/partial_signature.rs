@@ -67,7 +67,11 @@ pub(crate) fn validate_partial_signature_message(
         .first()
         .ok_or(ValidationFailure::NoSigners)?;
 
-    duty_state.update_for_partial_signature(&messages, signer)?;
+    duty_state.update_for_partial_signature(
+        &messages,
+        signer,
+        Some(validation_context.received_from),
+    )?;
 
     Ok(ValidatedSSVMessage::PartialSignatureMessages(messages))
 }
@@ -245,9 +249,10 @@ fn validate_partial_sig_messages_by_duty_logic(
         //   contribution
         // - 1 ValidatorRegistrationPartialSig for Validator Registration
         // - 1 VoluntaryExitPartialSig for Voluntary Exit
-        signer_state
-            .message_counts
-            .validate_partial_signature_message(partial_signature_messages)?;
+        signer_state.validate_partial_signature_limits(
+            partial_signature_messages.kind,
+            &validation_context.received_from,
+        )?;
     }
 
     // Check timing constraints
@@ -398,6 +403,7 @@ mod tests {
     use bls::{Hash256, Signature};
     use duties_tracker::DutyAssignment;
     use fork::{Fork, ForkSchedule};
+    use libp2p::PeerId;
     use openssl::{
         hash::MessageDigest,
         pkey::{PKey, Private, Public},
@@ -421,7 +427,7 @@ mod tests {
             FOUR_NODE_COMMITTEE, MockDutiesProvider, assert_validation_error,
             create_committee_info, create_message_id_for_test, create_operator_pub_keys,
             four_node_committee_and_keypair, generate_fork_schedule,
-            generate_random_rsa_public_keys, generate_test_key_pair, spec_with_gloas,
+            generate_random_rsa_public_keys, generate_test_key_pair, spec_with_gloas, test_peer,
         },
     };
 
@@ -524,6 +530,7 @@ mod tests {
             signed_ssv_message: signed_msg,
             committee_info,
             role,
+            received_from: test_peer(),
             received_at: SystemTime::now(),
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -1620,6 +1627,7 @@ mod tests {
             signed_ssv_message: signed_msg,
             committee_info,
             role,
+            received_from: test_peer(),
             received_at: now + Duration::from_secs(12 * slots_late),
             slots_per_epoch: SLOTS_PER_EPOCH_TEST,
             epochs_per_sync_committee_period: 256,
@@ -1896,6 +1904,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::AggregatorCommittee,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -1921,7 +1930,7 @@ mod tests {
             .unwrap(),
         };
         duty_state
-            .update_for_partial_signature(&dummy_messages, &signer_id)
+            .update_for_partial_signature(&dummy_messages, &signer_id, Some(test_peer()))
             .unwrap();
 
         // Now validate a message for slot 1 (which is "old")
@@ -2000,6 +2009,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::AggregatorCommittee,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2069,6 +2079,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::AggregatorCommittee,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2157,6 +2168,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::PTCAttester,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2791,6 +2803,7 @@ mod tests {
             signed_ssv_message: signed_msg,
             committee_info,
             role: Role::ProposerPreferences,
+            received_from: test_peer(),
             received_at,
             slots_per_epoch: SLOTS_PER_EPOCH_TEST,
             epochs_per_sync_committee_period: 256,
@@ -3350,6 +3363,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::ValidatorRegistration,
+            received_from: test_peer(),
             received_at: now, // received at slot-0 start; envelope slot 1 is 12s early
             slots_per_epoch: SLOTS_PER_EPOCH_TEST,
             epochs_per_sync_committee_period: 256,
@@ -3437,6 +3451,19 @@ mod tests {
             slot: u64,
             received_at: SystemTime,
         ) -> Result<ValidatedSSVMessage, ValidationFailure> {
+            self.deliver_from(duty_state, signer, kind, slot, received_at, test_peer())
+        }
+
+        /// As `deliver`, with `received_from` as the peer that delivers the packet.
+        fn deliver_from(
+            &self,
+            duty_state: &mut DutyState,
+            signer: OperatorId,
+            kind: PartialSignatureKind,
+            slot: u64,
+            received_at: SystemTime,
+            received_from: PeerId,
+        ) -> Result<ValidatedSSVMessage, ValidationFailure> {
             let signed = create_signed_partial_sig_message_at(
                 Role::Proposer,
                 kind,
@@ -3452,6 +3479,7 @@ mod tests {
                 received_at,
             );
             context.role = Role::Proposer;
+            context.received_from = received_from;
             context
                 .slot_clock
                 .set_current_time(received_at.duration_since(UNIX_EPOCH).unwrap());
@@ -3560,6 +3588,72 @@ mod tests {
         assert_eq!(MessageAcceptance::from(&failure), MessageAcceptance::Ignore);
         assert!(second_post.is_ok(), "{second_post:?}");
         assert!(second_early_randao.is_ok(), "{second_early_randao:?}");
+    }
+
+    // ============ Peer-aware repeat verdicts ============
+    //
+    // A second packet of an already accepted phase is the delivering peer's fault only if that
+    // peer delivered the accepted one. From any other peer it is an honest relay.
+
+    /// The proposer's RANDAO and post-consensus packets for one slot each arrive several times
+    /// through the complete partial-signature path, against one `DutyState`. The deliveries
+    /// differ only in the peer: the first copy is accepted, a copy from another peer is an
+    /// honest relay (Ignore), and a second copy from the peer that delivered the first is that
+    /// peer's fault (Reject).
+    #[test]
+    fn test_partial_signature_repeat_verdict_depends_on_delivering_peer() {
+        // Arrange: on-time packets for one proposal slot and one shared state.
+        let fixture = ProposerFixture::new();
+        let mut duty_state = proposer_duty_state();
+        let received_at = fixture.slot_start(MID_EPOCH_PROPOSAL_SLOT);
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+
+        for kind in [
+            PartialSignatureKind::RandaoPartialSig,
+            PartialSignatureKind::PostConsensus,
+        ] {
+            let mut deliver = |received_from| {
+                fixture.deliver_from(
+                    &mut duty_state,
+                    FIRST_SIGNER,
+                    kind,
+                    MID_EPOCH_PROPOSAL_SLOT,
+                    received_at,
+                    received_from,
+                )
+            };
+
+            // Act
+            let first = deliver(peer_a);
+            let relayed = deliver(peer_b);
+            let relayed_again = deliver(peer_b);
+            let repeated = deliver(peer_a);
+
+            // Assert: an ignored relay is not recorded, so relaying twice stays an honest relay.
+            assert!(first.is_ok(), "first copy of {kind:?}: {first:?}");
+            for relayed in [relayed, relayed_again] {
+                assert_validation_error(
+                    relayed,
+                    |failure| {
+                        matches!(failure, ValidationFailure::RelayedDuplicateMessage { .. })
+                            && MessageAcceptance::from(failure) == MessageAcceptance::Ignore
+                    },
+                    &format!("RelayedDuplicateMessage as Ignore ({kind:?} from another peer)"),
+                );
+            }
+            assert_validation_error(
+                repeated,
+                |failure| {
+                    matches!(
+                        failure,
+                        ValidationFailure::InvalidPartialSignatureTypeCount { .. }
+                    ) && MessageAcceptance::from(failure) == MessageAcceptance::Reject
+                },
+                &format!(
+                    "InvalidPartialSignatureTypeCount as Reject ({kind:?} from the delivering peer)"
+                ),
+            );
+        }
     }
 
     // ============ ProposerPreferences dedup criteria (#1131, #1254) ============
@@ -5038,7 +5132,7 @@ mod tests {
             .unwrap(),
         };
         duty_state
-            .update_for_partial_signature(&dummy, &signer_id)
+            .update_for_partial_signature(&dummy, &signer_id, Some(test_peer()))
             .unwrap();
 
         // Now an Aggregator message for an EARLIER slot (2) must be rejected.
@@ -5074,6 +5168,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Aggregator,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: SLOTS_PER_EPOCH_TEST,
             epochs_per_sync_committee_period: 256,
@@ -5735,6 +5830,7 @@ mod tests {
             signed_ssv_message: signed_msg,
             committee_info,
             role: Role::Aggregator,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: SLOTS_PER_EPOCH_TEST,
             epochs_per_sync_committee_period: 256,
