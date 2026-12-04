@@ -557,6 +557,7 @@ impl Client {
                     operator_id: operator_id.clone(),
                     is_synced: is_synced.clone(),
                     subnet_service: subnet_service.clone(),
+                    outbound_recorder: message_validator.clone(),
                 },
             )?)
         } else {

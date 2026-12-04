@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use libp2p::PeerId;
 use ssv_types::{
     CommitteeId, Epoch, OperatorId, Slot,
     consensus::{QbftMessage, QbftMessageType},
@@ -82,25 +83,38 @@ impl DutyState {
     /// For each operator involved in the signed message, this method:
     /// - Retrieves or creates the operator's state,
     /// - And delegates the update to the operator's state.
+    ///
+    /// `received_from` is the peer that delivered the message, or `None` when this node
+    /// published it.
     pub(crate) fn update_for_consensus_message(
         &mut self,
         signed_ssv_message: &SignedSSVMessage,
         consensus_message: &QbftMessage,
+        received_from: Option<PeerId>,
     ) {
         let msg_slot = Slot::from(consensus_message.height);
 
         for signer in signed_ssv_message.operator_ids() {
             let operator_state = self.get_or_create_operator(signer);
-            operator_state.update(signed_ssv_message, consensus_message, &msg_slot);
+            operator_state.update(
+                signed_ssv_message,
+                consensus_message,
+                &msg_slot,
+                received_from,
+            );
         }
     }
 
     /// Updates the duty state with information about a partial signature message.
     /// This records the message type in the message counts for the signer at the given slot.
+    ///
+    /// `received_from` is the peer that delivered the message, or `None` when this node
+    /// published it.
     pub(crate) fn update_for_partial_signature(
         &mut self,
         partial_signature_messages: &PartialSignatureMessages,
         signer: &OperatorId,
+        received_from: Option<PeerId>,
     ) -> Result<(), ValidationFailure> {
         let operator_state = self.get_or_create_operator(signer);
         let message_slot = partial_signature_messages.slot;
@@ -163,9 +177,9 @@ impl DutyState {
         }
 
         // Record the partial signature (only once)
-        signer_state
-            .message_counts
-            .record_partial_signature(partial_signature_messages.kind);
+        signer_state.record(received_from, |counts| {
+            counts.record_partial_signature(partial_signature_messages.kind)
+        });
 
         Ok(())
     }
@@ -251,6 +265,7 @@ impl OperatorState {
         signed_ssv_message: &SignedSSVMessage,
         consensus_message: &QbftMessage,
         msg_slot: &Slot,
+        received_from: Option<PeerId>,
     ) {
         let maybe_signer_state = self.get_signer_state_mut(msg_slot);
 
@@ -266,7 +281,7 @@ impl OperatorState {
             self.set_signer_state(msg_slot, signer_state)
         };
 
-        signer_state.update(signed_ssv_message, consensus_message);
+        signer_state.update(signed_ssv_message, consensus_message, received_from);
     }
 
     /// Sets the SignerState for a slot (first message or round change alike) and updates
@@ -297,8 +312,15 @@ pub(crate) struct SignerState {
     slot: Slot,
     /// The consensus round number associated with this slot.
     pub(crate) round: u64,
-    /// Records the count of each type of consensus message encountered.
+    /// Records the count of each type of message accepted for this signer, whichever peer
+    /// delivered it and including the messages this node published itself.
     pub(crate) message_counts: MessageCounts,
+    /// The same counts split by the peer that delivered each accepted message. A repeat from
+    /// the peer that delivered the first copy is that peer's fault; a repeat from any other
+    /// peer is an honest relay of a message this node already has. Boxed and lazily allocated
+    /// so that an empty ring entry pays one pointer. At most one entry per counter, because
+    /// `message_counts` admits one message per counter.
+    peer_counts: Option<Box<PeerCounts>>,
     /// Holds the hash of the proposal data, if a proposal was received.
     pub(crate) proposal_hash: Option<[u8; 32]>,
     /// A set of CommitteeIds indicating which committees have already been seen.
@@ -310,6 +332,10 @@ pub(crate) struct SignerState {
     /// two inline sets.
     root_budgets: Option<Box<SigningRootBudgets>>,
 }
+
+/// Counts of accepted messages per delivering peer, see `SignerState::peer_counts`.
+#[derive(Debug, Clone, Default)]
+struct PeerCounts(Vec<(PeerId, MessageCounts)>);
 
 /// Per-kind distinct-signing-root sets for the root-budgeted partial-signature kinds. The
 /// verdict for a repeat is peer-agnostic Ignore (SIP-94 §7), so membership is all that is
@@ -327,10 +353,97 @@ impl SignerState {
             slot,
             round,
             message_counts: MessageCounts::default(),
+            peer_counts: None,
             proposal_hash: None,
             seen_signers: HashSet::new(),
             root_budgets: None,
         }
+    }
+
+    /// The counts of messages accepted for this signer from `peer`.
+    fn counts_from(&self, peer: &PeerId) -> MessageCounts {
+        self.peer_counts
+            .as_ref()
+            .and_then(|peers| peers.0.iter().find(|(from, _)| from == peer))
+            .map(|(_, counts)| *counts)
+            .unwrap_or_default()
+    }
+
+    /// Applies `record` to the counts for all peers and, when a peer delivered the message, to
+    /// that peer's counts. `received_from` is `None` for a message this node published.
+    fn record(&mut self, received_from: Option<PeerId>, record: impl Fn(&mut MessageCounts)) {
+        record(&mut self.message_counts);
+
+        let Some(peer) = received_from else {
+            return;
+        };
+        let mut counts = self.counts_from(&peer);
+        record(&mut counts);
+        // Messages that no counter tracks leave no per-peer entry.
+        if counts == MessageCounts::default() {
+            return;
+        }
+        let peers = &mut self.peer_counts.get_or_insert_default().0;
+        match peers.iter_mut().find(|(from, _)| *from == peer) {
+            Some((_, existing)) => *existing = counts,
+            None => {
+                // One peer usually delivers everything counted for a signer, so do not let
+                // the first entry allocate room for four.
+                peers.reserve_exact(1);
+                peers.push((peer, counts));
+            }
+        }
+    }
+
+    /// Rule: expect at most 1 proposal, 1 prepare, 1 commit and 1 round change per round.
+    ///
+    /// A repeat from the peer that delivered the first copy is `DuplicatedMessage` (Reject).
+    /// A repeat from any other peer is `RelayedDuplicateMessage` (Ignore).
+    pub(crate) fn validate_consensus_message_limits(
+        &self,
+        signed_ssv_message: &SignedSSVMessage,
+        msg_type: QbftMessageType,
+        received_from: &PeerId,
+    ) -> Result<(), ValidationFailure> {
+        let from_peer = self.counts_from(received_from);
+        if let Some(kind) = from_peer.consensus_limit_reached(signed_ssv_message, msg_type) {
+            return Err(ValidationFailure::DuplicatedMessage {
+                got: format!("{kind}, having {from_peer:?}"),
+            });
+        }
+        if let Some(kind) = self
+            .message_counts
+            .consensus_limit_reached(signed_ssv_message, msg_type)
+        {
+            return Err(ValidationFailure::RelayedDuplicateMessage {
+                got: format!("{kind}, having {:?}", self.message_counts),
+            });
+        }
+        Ok(())
+    }
+
+    /// Rule: expect at most 1 pre-consensus and 1 post-consensus partial signature message.
+    ///
+    /// A repeat from the peer that delivered the first copy is
+    /// `InvalidPartialSignatureTypeCount` (Reject). A repeat from any other peer is
+    /// `RelayedDuplicateMessage` (Ignore).
+    pub(crate) fn validate_partial_signature_limits(
+        &self,
+        kind: PartialSignatureKind,
+        received_from: &PeerId,
+    ) -> Result<(), ValidationFailure> {
+        let from_peer = self.counts_from(received_from);
+        if let Some(phase) = from_peer.partial_signature_limit_reached(kind) {
+            return Err(ValidationFailure::InvalidPartialSignatureTypeCount {
+                got: format!("{phase}, having {from_peer:?}"),
+            });
+        }
+        if let Some(phase) = self.message_counts.partial_signature_limit_reached(kind) {
+            return Err(ValidationFailure::RelayedDuplicateMessage {
+                got: format!("{phase}, having {:?}", self.message_counts),
+            });
+        }
+        Ok(())
     }
 
     /// Per-kind distinct-signing-root budget (set, cap) for the two `Role::ProposerPreferences`
@@ -376,7 +489,12 @@ impl SignerState {
     /// - If the message is a proposal (and contains full data), it stores the hashed data.
     /// - If multiple operator IDs are present, it records the committee as seen.
     /// - Updates the message counts based on the message type.
-    fn update(&mut self, signed_ssv_message: &SignedSSVMessage, consensus_message: &QbftMessage) {
+    fn update(
+        &mut self,
+        signed_ssv_message: &SignedSSVMessage,
+        consensus_message: &QbftMessage,
+        received_from: Option<PeerId>,
+    ) {
         if !signed_ssv_message.full_data().is_empty()
             && consensus_message.qbft_message_type == QbftMessageType::Proposal
         {
@@ -389,21 +507,27 @@ impl SignerState {
                 .insert(signed_ssv_message.operator_ids().into());
         }
 
-        self.message_counts.record_consensus_message(
-            consensus_message.qbft_message_type,
-            signed_ssv_message.operator_ids().len(),
-        );
+        self.record(received_from, |counts| {
+            counts.record_consensus_message(
+                consensus_message.qbft_message_type,
+                signed_ssv_message.operator_ids().len(),
+            )
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ssv_types::{OperatorId, Slot, consensus::QbftMessageType, msgid::Role};
+    use bls::Signature;
+    use ssv_types::{
+        OperatorId, Slot, ValidatorIndex, VariableList, consensus::QbftMessageType, msgid::Role,
+        partial_sig::PartialSignatureMessage,
+    };
 
     use super::*;
     use crate::{
-        hash_data,
-        tests::{QbftMessageBuilder, create_signed_consensus_message},
+        MessageAcceptance, hash_data,
+        tests::{QbftMessageBuilder, create_signed_consensus_message, test_peer},
     };
 
     #[test]
@@ -425,7 +549,11 @@ mod tests {
         );
 
         // Update the duty state
-        duty_state.update_for_consensus_message(&signed_ssv_message, &qbft_message);
+        duty_state.update_for_consensus_message(
+            &signed_ssv_message,
+            &qbft_message,
+            Some(test_peer()),
+        );
 
         // Retrieve the operator state
         let operator_state = duty_state.get_or_create_operator(&operator_id);
@@ -468,7 +596,11 @@ mod tests {
         );
 
         // Update duty state with single-signer commit
-        duty_state.update_for_consensus_message(&signed_single_signer, &single_signer_commit);
+        duty_state.update_for_consensus_message(
+            &signed_single_signer,
+            &single_signer_commit,
+            Some(test_peer()),
+        );
 
         // Create a commit message with multiple signers (decided message, should NOT be counted)
         let multi_signer_commit =
@@ -482,7 +614,11 @@ mod tests {
         );
 
         // Update duty state with multi-signer commit
-        duty_state.update_for_consensus_message(&signed_multi_signer, &multi_signer_commit);
+        duty_state.update_for_consensus_message(
+            &signed_multi_signer,
+            &multi_signer_commit,
+            Some(test_peer()),
+        );
 
         // Retrieve the operator state
         let operator_state = duty_state.get_or_create_operator(&operator_id);
@@ -527,7 +663,11 @@ mod tests {
             vec![],
             vec![],
         );
-        duty_state.update_for_consensus_message(&signed_ssv_message, &qbft_message);
+        duty_state.update_for_consensus_message(
+            &signed_ssv_message,
+            &qbft_message,
+            Some(test_peer()),
+        );
     }
 
     #[test]
@@ -661,5 +801,493 @@ mod tests {
             1,
             "the recorded duty must count toward the epoch of its stored slot"
         );
+    }
+
+    // ==================== Peer-aware repeat verdicts ====================
+    //
+    // A repeat of a counted message is the delivering peer's fault only if that same peer
+    // delivered the accepted copy (Reject). From any other peer it is an honest relay of a message
+    // this node already has (Ignore), and so is a copy of a message this node published itself,
+    // which is recorded with no peer.
+
+    /// The signer whose messages the repeat-verdict tests record.
+    const SIGNER: OperatorId = OperatorId(1);
+    /// Signers of a decided (multi-signer) commit: a quorum of a four-operator committee.
+    const DECIDED_SIGNERS: [OperatorId; 3] = [OperatorId(1), OperatorId(2), OperatorId(3)];
+    /// The duty slot of every message in the repeat-verdict tests.
+    const DUTY_SLOT: Slot = Slot::new(1);
+    /// Ring size of the repeat-verdict duty states. Any size works, they hold one slot.
+    const RING_SIZE: usize = 10;
+    /// The four consensus message types, each with its own per-round counter.
+    const CONSENSUS_TYPES: [QbftMessageType; 4] = [
+        QbftMessageType::Proposal,
+        QbftMessageType::Prepare,
+        QbftMessageType::Commit,
+        QbftMessageType::RoundChange,
+    ];
+    /// One pre-consensus kind and the post-consensus kind, each with its own counter.
+    const COUNTED_PARTIAL_KINDS: [PartialSignatureKind; 2] = [
+        PartialSignatureKind::RandaoPartialSig,
+        PartialSignatureKind::PostConsensus,
+    ];
+    /// More own publishes of one type than a `u8` counter can hold.
+    const OWN_PUBLISH_COUNT: usize = 300;
+
+    /// A consensus message as the production update and limit paths take it.
+    type ConsensusMessage = (SignedSSVMessage, QbftMessage);
+
+    /// Builds a `Role::Committee` message of `msg_type` for `DUTY_SLOT` in `round`, signed by
+    /// `signers`.
+    fn consensus_message(
+        msg_type: QbftMessageType,
+        round: u64,
+        signers: &[OperatorId],
+    ) -> ConsensusMessage {
+        let qbft_message = QbftMessageBuilder::new(Role::Committee, msg_type)
+            .with_height(DUTY_SLOT.as_u64())
+            .with_round(round)
+            .build();
+        let signed_ssv_message =
+            create_signed_consensus_message(qbft_message.clone(), signers.to_vec(), vec![], vec![]);
+        (signed_ssv_message, qbft_message)
+    }
+
+    /// Builds a one-entry partial signature packet of `kind` from `SIGNER` for `DUTY_SLOT`.
+    fn partial_signature_messages(kind: PartialSignatureKind) -> PartialSignatureMessages {
+        PartialSignatureMessages {
+            kind,
+            slot: DUTY_SLOT,
+            messages: VariableList::new(vec![PartialSignatureMessage {
+                partial_signature: Signature::empty(),
+                signing_root: Hash256::ZERO,
+                signer: SIGNER,
+                validator_index: ValidatorIndex(0),
+            }])
+            .expect("one partial signature should fit"),
+        }
+    }
+
+    /// `signer`'s state for `DUTY_SLOT`, which every recorded message leaves behind.
+    fn signer_state(duty_state: &mut DutyState, signer: OperatorId) -> &SignerState {
+        duty_state
+            .get_or_create_operator(&signer)
+            .get_signer_state(&DUTY_SLOT)
+            .expect("a recorded message leaves a signer state for its slot")
+    }
+
+    /// Records `message` as accepted from `received_from`, `None` being an own publish.
+    fn record_consensus(
+        duty_state: &mut DutyState,
+        (signed_ssv_message, qbft_message): &ConsensusMessage,
+        received_from: Option<PeerId>,
+    ) {
+        duty_state.update_for_consensus_message(signed_ssv_message, qbft_message, received_from);
+    }
+
+    /// Records a packet of `kind` from `SIGNER` as accepted from `received_from`, `None` being
+    /// an own publish.
+    fn record_partial_signature(
+        duty_state: &mut DutyState,
+        kind: PartialSignatureKind,
+        received_from: Option<PeerId>,
+    ) {
+        duty_state
+            .update_for_partial_signature(&partial_signature_messages(kind), &SIGNER, received_from)
+            .expect("a counted kind is recorded unconditionally");
+    }
+
+    /// The limit verdict for `peer` delivering `message`, read from `SIGNER`'s state.
+    fn consensus_limit_verdict(
+        duty_state: &mut DutyState,
+        (signed_ssv_message, qbft_message): &ConsensusMessage,
+        peer: &PeerId,
+    ) -> Result<(), ValidationFailure> {
+        signer_state(duty_state, SIGNER).validate_consensus_message_limits(
+            signed_ssv_message,
+            qbft_message.qbft_message_type,
+            peer,
+        )
+    }
+
+    /// The limit verdict for `peer` delivering a packet of `kind`, read from `SIGNER`'s state.
+    fn partial_signature_limit_verdict(
+        duty_state: &mut DutyState,
+        kind: PartialSignatureKind,
+        peer: &PeerId,
+    ) -> Result<(), ValidationFailure> {
+        signer_state(duty_state, SIGNER).validate_partial_signature_limits(kind, peer)
+    }
+
+    /// Asserts that `verdict` is a failure accepted by `is_expected` and classified as
+    /// `acceptance` for gossip.
+    fn assert_repeat_verdict(
+        verdict: Result<(), ValidationFailure>,
+        is_expected: impl Fn(&ValidationFailure) -> bool,
+        acceptance: MessageAcceptance,
+        context: &str,
+    ) {
+        let failure = verdict.expect_err(context);
+        assert!(is_expected(&failure), "{context}: got {failure:?}");
+        assert_eq!(
+            MessageAcceptance::from(&failure),
+            acceptance,
+            "{context}: wrong gossip verdict for {failure:?}"
+        );
+    }
+
+    /// A consensus repeat that is the delivering peer's fault: `DuplicatedMessage`, Reject.
+    fn assert_duplicated_message(verdict: Result<(), ValidationFailure>, context: &str) {
+        assert_repeat_verdict(
+            verdict,
+            |failure| matches!(failure, ValidationFailure::DuplicatedMessage { .. }),
+            MessageAcceptance::Reject,
+            context,
+        );
+    }
+
+    /// A partial signature repeat that is the delivering peer's fault:
+    /// `InvalidPartialSignatureTypeCount`, Reject.
+    fn assert_invalid_partial_signature_type_count(
+        verdict: Result<(), ValidationFailure>,
+        context: &str,
+    ) {
+        assert_repeat_verdict(
+            verdict,
+            |failure| {
+                matches!(
+                    failure,
+                    ValidationFailure::InvalidPartialSignatureTypeCount { .. }
+                )
+            },
+            MessageAcceptance::Reject,
+            context,
+        );
+    }
+
+    /// A repeat that is not the delivering peer's fault: `RelayedDuplicateMessage`, Ignore.
+    fn assert_relayed_duplicate(verdict: Result<(), ValidationFailure>, context: &str) {
+        assert_repeat_verdict(
+            verdict,
+            |failure| matches!(failure, ValidationFailure::RelayedDuplicateMessage { .. }),
+            MessageAcceptance::Ignore,
+            context,
+        );
+    }
+
+    #[test]
+    fn test_consensus_repeat_rejected_for_delivering_peer_and_ignored_for_other_peer() {
+        for msg_type in CONSENSUS_TYPES {
+            // Arrange: `peer_a` delivered the accepted copy.
+            let mut duty_state = DutyState::new(RING_SIZE);
+            let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+            let message = consensus_message(msg_type, FIRST_ROUND, &[SIGNER]);
+            record_consensus(&mut duty_state, &message, Some(peer_a));
+
+            // Act
+            let from_delivering_peer = consensus_limit_verdict(&mut duty_state, &message, &peer_a);
+            let from_other_peer = consensus_limit_verdict(&mut duty_state, &message, &peer_b);
+
+            // Assert: only the peer that delivered the first copy is at fault for the repeat.
+            assert_duplicated_message(
+                from_delivering_peer,
+                &format!("{msg_type:?} repeated by the peer that delivered it"),
+            );
+            assert_relayed_duplicate(
+                from_other_peer,
+                &format!("{msg_type:?} relayed by another peer"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_consensus_limit_counts_each_message_type_separately() {
+        for (recorded, other) in [
+            (QbftMessageType::Proposal, QbftMessageType::Prepare),
+            (QbftMessageType::Prepare, QbftMessageType::Commit),
+            (QbftMessageType::Commit, QbftMessageType::RoundChange),
+            (QbftMessageType::RoundChange, QbftMessageType::Proposal),
+        ] {
+            // Arrange: `peer_a` delivered one type.
+            let mut duty_state = DutyState::new(RING_SIZE);
+            let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+            let recorded_message = consensus_message(recorded, FIRST_ROUND, &[SIGNER]);
+            record_consensus(&mut duty_state, &recorded_message, Some(peer_a));
+            let other_message = consensus_message(other, FIRST_ROUND, &[SIGNER]);
+
+            // Act
+            let from_delivering_peer =
+                consensus_limit_verdict(&mut duty_state, &other_message, &peer_a);
+            let from_other_peer = consensus_limit_verdict(&mut duty_state, &other_message, &peer_b);
+
+            // Assert: a type that was not accepted yet is not a repeat for either peer.
+            assert_eq!(
+                from_delivering_peer,
+                Ok(()),
+                "{other:?} after {recorded:?} from the same peer"
+            );
+            assert_eq!(
+                from_other_peer,
+                Ok(()),
+                "{other:?} after {recorded:?} from another peer"
+            );
+        }
+    }
+
+    #[test]
+    fn test_consensus_repeat_of_own_publish_ignored_for_every_peer() {
+        for msg_type in CONSENSUS_TYPES {
+            // Arrange: this node published the message, so no peer delivered it.
+            let mut duty_state = DutyState::new(RING_SIZE);
+            let message = consensus_message(msg_type, FIRST_ROUND, &[SIGNER]);
+            record_consensus(&mut duty_state, &message, None);
+
+            for peer in [PeerId::random(), PeerId::random()] {
+                // Act
+                let verdict = consensus_limit_verdict(&mut duty_state, &message, &peer);
+
+                // Assert: whoever relays it back is not at fault.
+                assert_relayed_duplicate(
+                    verdict,
+                    &format!("own {msg_type:?} relayed back by a peer"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_consensus_repeat_verdict_follows_the_peer_that_delivered_each_type() {
+        // Arrange: `peer_a` delivered the proposal, `peer_b` the prepare.
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+        let proposal = consensus_message(QbftMessageType::Proposal, FIRST_ROUND, &[SIGNER]);
+        let prepare = consensus_message(QbftMessageType::Prepare, FIRST_ROUND, &[SIGNER]);
+        record_consensus(&mut duty_state, &proposal, Some(peer_a));
+        record_consensus(&mut duty_state, &prepare, Some(peer_b));
+
+        // Act
+        let proposal_from_a = consensus_limit_verdict(&mut duty_state, &proposal, &peer_a);
+        let proposal_from_b = consensus_limit_verdict(&mut duty_state, &proposal, &peer_b);
+        let prepare_from_a = consensus_limit_verdict(&mut duty_state, &prepare, &peer_a);
+        let prepare_from_b = consensus_limit_verdict(&mut duty_state, &prepare, &peer_b);
+
+        // Assert: each peer is at fault only for the type it delivered itself.
+        assert_duplicated_message(proposal_from_a, "peer_a repeats its own proposal");
+        assert_relayed_duplicate(proposal_from_b, "peer_b relays peer_a's proposal");
+        assert_relayed_duplicate(prepare_from_a, "peer_a relays peer_b's prepare");
+        assert_duplicated_message(prepare_from_b, "peer_b repeats its own prepare");
+    }
+
+    #[test]
+    fn test_consensus_peer_counts_accumulate_types_delivered_by_one_peer() {
+        // Arrange: `peer_a` delivered every type of the round, one after another.
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+        let messages =
+            CONSENSUS_TYPES.map(|msg_type| consensus_message(msg_type, FIRST_ROUND, &[SIGNER]));
+        for message in &messages {
+            record_consensus(&mut duty_state, message, Some(peer_a));
+        }
+
+        for (message, msg_type) in messages.iter().zip(CONSENSUS_TYPES) {
+            // Act
+            let from_delivering_peer = consensus_limit_verdict(&mut duty_state, message, &peer_a);
+            let from_other_peer = consensus_limit_verdict(&mut duty_state, message, &peer_b);
+
+            // Assert: a later delivery does not erase what the peer delivered before it.
+            assert_duplicated_message(
+                from_delivering_peer,
+                &format!("{msg_type:?} repeated after peer_a delivered every type"),
+            );
+            assert_relayed_duplicate(
+                from_other_peer,
+                &format!("{msg_type:?} relayed after peer_a delivered every type"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_higher_round_replaces_signer_state_and_clears_peer_counts() {
+        // Arrange: `peer_a` delivered the signer's round-1 prepare.
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+        let next_round = FIRST_ROUND + 1;
+        let first_round_prepare =
+            consensus_message(QbftMessageType::Prepare, FIRST_ROUND, &[SIGNER]);
+        let round_change = consensus_message(QbftMessageType::RoundChange, next_round, &[SIGNER]);
+        let next_round_prepare = consensus_message(QbftMessageType::Prepare, next_round, &[SIGNER]);
+        record_consensus(&mut duty_state, &first_round_prepare, Some(peer_a));
+
+        // Act: the signer's round-2 round change, also from `peer_a`, replaces the state.
+        record_consensus(&mut duty_state, &round_change, Some(peer_a));
+
+        // Assert: the round-1 prepare counts against nobody in round 2.
+        assert_eq!(signer_state(&mut duty_state, SIGNER).round, next_round);
+        assert_eq!(
+            consensus_limit_verdict(&mut duty_state, &next_round_prepare, &peer_a),
+            Ok(()),
+            "round-2 prepare from the peer that delivered the round-1 prepare"
+        );
+        assert_eq!(
+            consensus_limit_verdict(&mut duty_state, &next_round_prepare, &peer_b),
+            Ok(()),
+            "round-2 prepare from another peer"
+        );
+        // Self-check: the new state does track the round-2 message that created it.
+        assert_duplicated_message(
+            consensus_limit_verdict(&mut duty_state, &round_change, &peer_a),
+            "round-2 round change repeated by the peer that delivered it",
+        );
+    }
+
+    #[test]
+    fn test_multi_signer_commit_never_trips_limit_and_leaves_no_peer_entry() {
+        // Arrange
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let peer_a = PeerId::random();
+        let decided = consensus_message(QbftMessageType::Commit, FIRST_ROUND, &DECIDED_SIGNERS);
+        let single_signer = consensus_message(QbftMessageType::Commit, FIRST_ROUND, &[SIGNER]);
+
+        // Act: `peer_a` delivers the decided commit.
+        record_consensus(&mut duty_state, &decided, Some(peer_a));
+
+        // Assert: no counter moved and nothing was allocated per peer, for any of its signers.
+        for signer in DECIDED_SIGNERS {
+            let state = signer_state(&mut duty_state, signer);
+            assert_eq!(
+                state.message_counts,
+                MessageCounts::default(),
+                "decided commit counted for {signer:?}"
+            );
+            assert!(
+                state.peer_counts.is_none(),
+                "decided commit left a per-peer entry for {signer:?}"
+            );
+        }
+        // The decided commit does not use up the signer's single-signer commit either.
+        assert_eq!(
+            consensus_limit_verdict(&mut duty_state, &single_signer, &peer_a),
+            Ok(()),
+            "single-signer commit after a decided commit from the same peer"
+        );
+
+        // Act: the same peer delivers the signer's single-signer commit, which is counted.
+        record_consensus(&mut duty_state, &single_signer, Some(peer_a));
+
+        // Assert: a decided commit is exempt even from the peer whose commit count is used up.
+        assert_duplicated_message(
+            consensus_limit_verdict(&mut duty_state, &single_signer, &peer_a),
+            "single-signer commit repeated by the peer that delivered it",
+        );
+        assert_eq!(
+            consensus_limit_verdict(&mut duty_state, &decided, &peer_a),
+            Ok(()),
+            "decided commit from a peer whose single-signer commit count is used up"
+        );
+    }
+
+    #[test]
+    fn test_partial_signature_repeat_rejected_for_delivering_peer_and_ignored_for_other_peer() {
+        for (kind, other_phase) in [
+            (
+                PartialSignatureKind::RandaoPartialSig,
+                PartialSignatureKind::PostConsensus,
+            ),
+            (
+                PartialSignatureKind::PostConsensus,
+                PartialSignatureKind::RandaoPartialSig,
+            ),
+        ] {
+            // Arrange: `peer_a` delivered the accepted packet.
+            let mut duty_state = DutyState::new(RING_SIZE);
+            let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+            record_partial_signature(&mut duty_state, kind, Some(peer_a));
+
+            // Act
+            let from_delivering_peer =
+                partial_signature_limit_verdict(&mut duty_state, kind, &peer_a);
+            let from_other_peer = partial_signature_limit_verdict(&mut duty_state, kind, &peer_b);
+            let other_phase_from_delivering_peer =
+                partial_signature_limit_verdict(&mut duty_state, other_phase, &peer_a);
+
+            // Assert: only the peer that delivered the first copy is at fault for the repeat,
+            // and the other phase has its own count.
+            assert_invalid_partial_signature_type_count(
+                from_delivering_peer,
+                &format!("{kind:?} repeated by the peer that delivered it"),
+            );
+            assert_relayed_duplicate(
+                from_other_peer,
+                &format!("{kind:?} relayed by another peer"),
+            );
+            assert_eq!(
+                other_phase_from_delivering_peer,
+                Ok(()),
+                "{other_phase:?} after {kind:?} from the same peer"
+            );
+        }
+    }
+
+    #[test]
+    fn test_partial_signature_repeat_of_own_publish_ignored_for_every_peer() {
+        for kind in COUNTED_PARTIAL_KINDS {
+            // Arrange: this node published the packet, so no peer delivered it.
+            let mut duty_state = DutyState::new(RING_SIZE);
+            record_partial_signature(&mut duty_state, kind, None);
+
+            for peer in [PeerId::random(), PeerId::random()] {
+                // Act
+                let verdict = partial_signature_limit_verdict(&mut duty_state, kind, &peer);
+
+                // Assert: whoever relays it back is not at fault.
+                assert_relayed_duplicate(verdict, &format!("own {kind:?} relayed back by a peer"));
+            }
+        }
+    }
+
+    /// Own publishes are recorded without a limit check, so a counter can be asked to go past
+    /// `u8::MAX`. It must stay there: an overflow panics in debug builds and wraps to a count
+    /// that no longer reads as a repeat in release builds.
+    #[test]
+    fn test_own_publish_counts_saturate_and_still_read_as_repeats() {
+        // Arrange
+        let mut duty_state = DutyState::new(RING_SIZE);
+        let peer = PeerId::random();
+        let consensus_messages =
+            CONSENSUS_TYPES.map(|msg_type| consensus_message(msg_type, FIRST_ROUND, &[SIGNER]));
+
+        // Act: publish every counted type more often than its counter can hold.
+        for _ in 0..OWN_PUBLISH_COUNT {
+            for message in &consensus_messages {
+                record_consensus(&mut duty_state, message, None);
+            }
+            for kind in COUNTED_PARTIAL_KINDS {
+                record_partial_signature(&mut duty_state, kind, None);
+            }
+        }
+
+        // Assert: every counter stopped at its maximum and every type is still a repeat.
+        assert_eq!(
+            signer_state(&mut duty_state, SIGNER).message_counts,
+            MessageCounts {
+                pre_consensus: u8::MAX,
+                proposal: u8::MAX,
+                prepare: u8::MAX,
+                commit: u8::MAX,
+                round_change: u8::MAX,
+                post_consensus: u8::MAX,
+            }
+        );
+        for (message, msg_type) in consensus_messages.iter().zip(CONSENSUS_TYPES) {
+            assert_relayed_duplicate(
+                consensus_limit_verdict(&mut duty_state, message, &peer),
+                &format!("own {msg_type:?} relayed back after {OWN_PUBLISH_COUNT} publishes"),
+            );
+        }
+        for kind in COUNTED_PARTIAL_KINDS {
+            assert_relayed_duplicate(
+                partial_signature_limit_verdict(&mut duty_state, kind, &peer),
+                &format!("own {kind:?} relayed back after {OWN_PUBLISH_COUNT} publishes"),
+            );
+        }
     }
 }

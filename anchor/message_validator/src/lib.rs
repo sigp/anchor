@@ -14,6 +14,7 @@ use database::NetworkState;
 pub use duties_tracker::DutiesProvider;
 use duties_tracker::DutyAssignment;
 use fork::{Fork, ForkSchedule};
+use libp2p::PeerId;
 pub use libp2p::gossipsub::MessageAcceptance;
 use openssl::{
     hash::MessageDigest,
@@ -196,9 +197,14 @@ pub enum ValidationFailure {
     TooManyDistinctSigningRoots {
         got: String,
     },
-    /// Any repeat of a signing root already recorded for the message's
-    /// (`MessageId`, operator, slot, partial-signature kind), regardless of the propagation
-    /// peer (SIP-94 §7). Ignore-class.
+    /// A repeat that is not the delivering peer's fault. Ignore-class.
+    ///
+    /// - Counted message types: a message of a type already accepted for the signer in this slot
+    ///   and round, delivered by a peer other than the one that delivered the first copy. The same
+    ///   peer repeating it is `DuplicatedMessage` or `InvalidPartialSignatureTypeCount`.
+    /// - Root-budgeted kinds: any repeat of a signing root already recorded for the message's
+    ///   (`MessageId`, operator, slot, partial-signature kind), regardless of the propagation peer
+    ///   (SIP-94 §7).
     RelayedDuplicateMessage {
         got: String,
     },
@@ -378,6 +384,8 @@ struct ValidationContext<'a, S> {
     pub signed_ssv_message: &'a SignedSSVMessage,
     pub role: Role, // Small value type can remain owned
     pub committee_info: &'a CommitteeInfo,
+    /// The peer that delivered this copy of the message.
+    pub received_from: PeerId,
     pub received_at: SystemTime, // Small value type
     pub slots_per_epoch: u64,
     pub epochs_per_sync_committee_period: u64,
@@ -386,6 +394,12 @@ struct ValidationContext<'a, S> {
     pub operator_pub_keys: &'a HashMap<OperatorId, Rsa<Public>>,
     pub fork_schedule: Arc<ForkSchedule>,
     pub spec: Arc<ChainSpec>,
+}
+
+/// Records the messages this node publishes in the gossip validation state.
+pub trait OutboundRecorder: Send + Sync {
+    /// Records `message` as seen. Call it once the message is handed to the network.
+    fn record_outbound(&self, message: &SignedSSVMessage);
 }
 
 pub struct Validator<S: SlotClock, D: DutiesProvider> {
@@ -474,11 +488,23 @@ impl<S: SlotClock + 'static, D: DutiesProvider> Validator<S, D> {
     /// The `topic_context` provides information about which topic the message was
     /// received on, enabling validation of whether the message is on the correct
     /// subnet for its committee based on the topic's fork.
-    pub fn validate(&self, message_data: &[u8], topic_context: &TopicContext) -> ValidationResult {
+    ///
+    /// `received_from` is the peer that delivered this copy. A repeat of a message is that
+    /// peer's fault only if the same peer delivered the earlier copy.
+    pub fn validate(
+        &self,
+        message_data: &[u8],
+        topic_context: &TopicContext,
+        received_from: PeerId,
+    ) -> ValidationResult {
         match SignedSSVMessage::from_ssz_bytes(message_data) {
             Ok(signed_ssv_message) => {
                 trace!(msg = ?signed_ssv_message, "SignedSSVMessage deserialized");
-                match self.validate_decoded_message(&signed_ssv_message, topic_context) {
+                match self.validate_decoded_message(
+                    &signed_ssv_message,
+                    topic_context,
+                    received_from,
+                ) {
                     Ok(validated_message) => ValidationResult::Success(validated_message),
                     Err(failure) => {
                         ValidationResult::PostDecodeFailure(failure, signed_ssv_message)
@@ -495,6 +521,7 @@ impl<S: SlotClock + 'static, D: DutiesProvider> Validator<S, D> {
         &self,
         signed_ssv_message: &SignedSSVMessage,
         topic_context: &TopicContext,
+        received_from: PeerId,
     ) -> Result<ValidatedMessage, ValidationFailure> {
         let role = validate_structure_and_role(signed_ssv_message)?;
         let ssv_message = signed_ssv_message.ssv_message();
@@ -554,6 +581,7 @@ impl<S: SlotClock + 'static, D: DutiesProvider> Validator<S, D> {
             signed_ssv_message,
             role,
             committee_info: &committee_info,
+            received_from,
             received_at: SystemTime::now(),
             slots_per_epoch: self.slots_per_epoch,
             epochs_per_sync_committee_period: self.epochs_per_sync_committee_period,
@@ -733,6 +761,46 @@ impl<S: SlotClock + 'static, D: DutiesProvider> Validator<S, D> {
 
         trace!(subnet = ?expected_subnet, fork = ?expected_fork, "Topic validation passed");
         Ok(())
+    }
+}
+
+/// Records a message this node is publishing in the validation state, as the messages
+/// accepted from peers are. A copy that a peer relays back is then a repeat and is ignored.
+/// The gossipsub duplicate cache normally stops such a copy first; the record covers the
+/// copies that cache does not recognise, which without it would be accepted as new and
+/// forwarded a second time.
+///
+/// Nothing is validated here, see [`validate_outbound_message`].
+impl<S: SlotClock + 'static, D: DutiesProvider> OutboundRecorder for Validator<S, D> {
+    fn record_outbound(&self, signed_ssv_message: &SignedSSVMessage) {
+        let ssv_message = signed_ssv_message.ssv_message();
+        let Some(role) = ssv_message.msg_id().role() else {
+            return;
+        };
+        // Decode before taking the duty state, so that its map entry is neither held across
+        // the decode nor created for a message that records nothing.
+        let duty_state = || self.get_duty_state(ssv_message.msg_id(), role, self.slots_per_epoch);
+
+        match ssv_message.msg_type() {
+            MsgType::SSVConsensusMsgType => {
+                if let Ok(consensus_message) = QbftMessage::from_ssz_bytes(ssv_message.data()) {
+                    duty_state().update_for_consensus_message(
+                        signed_ssv_message,
+                        &consensus_message,
+                        None,
+                    );
+                }
+            }
+            MsgType::SSVPartialSignatureMsgType => {
+                if let Ok(messages) = PartialSignatureMessages::from_ssz_bytes(ssv_message.data())
+                    && let [signer] = signed_ssv_message.operator_ids()
+                {
+                    // The only failure is a root-budgeted packet that adds nothing new or
+                    // exceeds its budget. Such a packet is left unrecorded.
+                    let _ = duty_state().update_for_partial_signature(&messages, signer, None);
+                }
+            }
+        }
     }
 }
 
@@ -1310,19 +1378,30 @@ pub(crate) fn hash_data(full_data: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::HashMap,
+        sync::Arc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
 
     use bls::{Hash256, PublicKeyBytes, Signature};
+    use database::{
+        NetworkDatabase, PendingStateUpdates,
+        test_utils::{TEST_NETWORK, commit_and_publish, generators},
+    };
     use duties_tracker::{DutiesProvider, DutyAssignment};
+    use fork::{Fork, ForkLifecycle};
+    use libp2p::PeerId;
     use openssl::{
         hash::MessageDigest,
         pkey::{PKey, Private, Public},
         rsa::Rsa,
         sign::Signer,
     };
+    use slot_clock::{ManualSlotClock, SlotClock};
     use ssv_types::{
-        CommitteeId, CommitteeInfo, IndexSet, OperatorId, RSA_SIGNATURE_SIZE, ValidatorIndex,
-        VariableList,
+        CommitteeId, CommitteeInfo, IndexSet, Operator, OperatorId, RSA_SIGNATURE_SIZE,
+        ValidatorIndex, VariableList,
         consensus::{QbftMessage, QbftMessageType},
         domain_type::DomainType,
         message::{MsgType, SSVMessage, SignedSSVMessage},
@@ -1330,9 +1409,15 @@ mod tests {
         partial_sig::{PartialSignatureKind, PartialSignatureMessage, PartialSignatureMessages},
     };
     use ssz::Encode;
-    use types::{Epoch, Slot};
+    use subnet_service::start_subnet_service;
+    use task_executor::test_utils::TestRuntime;
+    use tokio::sync::watch;
+    use types::{Epoch, MainnetEthSpec, Slot};
 
-    use crate::{MessageAcceptance, ValidationFailure, hash_data, validate_outbound};
+    use crate::{
+        MessageAcceptance, OutboundRecorder, TopicContext, ValidationFailure, ValidationResult,
+        Validator, hash_data, validate_outbound,
+    };
 
     // Constants for committee sizes in tests to improve readability.
     pub(crate) const SINGLE_NODE_COMMITTEE: usize = 1;
@@ -1630,6 +1715,13 @@ mod tests {
             .collect()
     }
 
+    /// The peer that delivers messages in tests that do not care which peer it is. One fixed
+    /// peer, so that a repeat in such a test is a repeat from the same peer.
+    pub(crate) fn test_peer() -> PeerId {
+        static PEER: std::sync::LazyLock<PeerId> = std::sync::LazyLock::new(PeerId::random);
+        *PEER
+    }
+
     // Create a committee info object for tests
     pub(crate) fn generate_test_key_pair() -> (Rsa<Private>, Rsa<Public>) {
         let private_key = Rsa::generate(2048).expect("Failed to generate RSA key");
@@ -1818,6 +1910,298 @@ mod tests {
             _validator_pubkey: &PublicKeyBytes,
         ) -> DutyAssignment {
             self.proposer_assignment
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Own publish tests (`OutboundRecorder`)
+    // ---------------------------------------------------------------------
+
+    const OWN_PUBLISH_SLOTS_PER_EPOCH: u64 = 32;
+    const OWN_PUBLISH_SLOT_DURATION: Duration = Duration::from_secs(12);
+    /// Duty slot of the published messages, and the genesis slot of the fixture clock: it starts
+    /// at the wall-clock time of construction, because `Validator::validate` reads the receive
+    /// time itself.
+    const OWN_PUBLISH_SLOT: Slot = Slot::new(1);
+    /// This node's operator, the signer of the messages it publishes.
+    const OWN_OPERATOR: OperatorId = OperatorId(1);
+    /// The other operators of the four-operator committee.
+    const OTHER_OPERATORS: std::ops::RangeInclusive<u64> = 2..=4;
+
+    /// A real `Validator` over an in-memory database holding one four-operator committee with
+    /// one validator. `OWN_OPERATOR` is registered with the key the fixture signs with.
+    struct OwnPublishFixture {
+        validator: Arc<Validator<ManualSlotClock, MockDutiesProvider>>,
+        message_id: MessageId,
+        private_key: Rsa<Private>,
+        // Keep the network state, the fork lifecycle and the spawned tasks alive.
+        _database: NetworkDatabase,
+        _lifecycle_tx: watch::Sender<ForkLifecycle>,
+        _runtime: TestRuntime,
+    }
+
+    impl OwnPublishFixture {
+        fn new() -> Self {
+            let (private_key, public_key) = generate_test_key_pair();
+            let database = NetworkDatabase::new_in_memory(&public_key, TEST_NETWORK)
+                .expect("in-memory database should open");
+            let mut operators = vec![Operator::new_with_pubkey(
+                public_key,
+                OWN_OPERATOR,
+                Default::default(),
+            )];
+            operators.extend(OTHER_OPERATORS.map(generators::operator::with_id));
+            let cluster = generators::cluster::with_operators(&operators);
+            let (validator_metadata, shares) =
+                generators::validator::with_consistent_shares(&cluster);
+            {
+                let mut conn = database.connection().expect("connection should open");
+                let tx = conn.transaction().expect("transaction should start");
+                let mut pending = PendingStateUpdates::default();
+                for operator in &operators {
+                    database
+                        .insert_operator_tx(operator, &tx, &mut pending)
+                        .expect("operator should insert");
+                }
+                database
+                    .insert_validator_tx(
+                        cluster.clone(),
+                        &validator_metadata,
+                        shares,
+                        &tx,
+                        &mut pending,
+                    )
+                    .expect("validator should insert");
+                commit_and_publish(&database, tx, pending);
+            }
+
+            let runtime = TestRuntime::default();
+            let spec = spec_with_gloas(None);
+            let fork_schedule = generate_fork_schedule(Fork::Alan);
+            let (lifecycle_tx, lifecycle_rx) = watch::channel(ForkLifecycle::Normal {
+                current: fork_schedule.active_fork_config(Epoch::new(0)).clone(),
+            });
+            let clock = ManualSlotClock::new(
+                OWN_PUBLISH_SLOT,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("wall clock should be past the Unix epoch"),
+                OWN_PUBLISH_SLOT_DURATION,
+            );
+            let (subnet_service, _topic_events) = start_subnet_service::<_, MainnetEthSpec>(
+                database.watch(),
+                false,
+                true,
+                &runtime.task_executor,
+                clock.clone(),
+                spec.clone(),
+                fork_schedule.clone(),
+                lifecycle_rx,
+            );
+            let validator = Validator::new(
+                database.watch(),
+                OWN_PUBLISH_SLOTS_PER_EPOCH,
+                256,
+                512,
+                Arc::new(MockDutiesProvider::default()),
+                clock,
+                subnet_service,
+                fork_schedule,
+                spec,
+                &runtime.task_executor,
+            );
+
+            Self {
+                validator,
+                message_id: MessageId::new(
+                    &DomainType::default(),
+                    Role::Committee,
+                    &DutyExecutor::Committee(cluster.committee_id()),
+                ),
+                private_key,
+                _database: database,
+                _lifecycle_tx: lifecycle_tx,
+                _runtime: runtime,
+            }
+        }
+
+        /// This node's round-1 prepare for `OWN_PUBLISH_SLOT`.
+        fn signed_prepare(&self) -> SignedSSVMessage {
+            let qbft_message = QbftMessageBuilder::new(Role::Committee, QbftMessageType::Prepare)
+                .with_identifier(self.message_id.clone())
+                .with_height(OWN_PUBLISH_SLOT.as_u64())
+                .build();
+            create_signed_consensus_message(
+                qbft_message,
+                vec![OWN_OPERATOR],
+                vec![],
+                vec![self.private_key.clone()],
+            )
+        }
+
+        /// This node's post-consensus partial signature packet for `OWN_PUBLISH_SLOT`.
+        fn signed_post_consensus(&self) -> SignedSSVMessage {
+            let messages = PartialSignatureMessages {
+                kind: PartialSignatureKind::PostConsensus,
+                slot: OWN_PUBLISH_SLOT,
+                messages: VariableList::new(vec![PartialSignatureMessage {
+                    partial_signature: Signature::empty(),
+                    signing_root: Hash256::ZERO,
+                    signer: OWN_OPERATOR,
+                    validator_index: ValidatorIndex(0),
+                }])
+                .expect("one partial signature should fit"),
+            };
+            let ssv_message = SSVMessage::new(
+                MsgType::SSVPartialSignatureMsgType,
+                self.message_id.clone(),
+                messages.as_ssz_bytes(),
+            )
+            .expect("SSVMessage should be created");
+            let key = PKey::from_rsa(self.private_key.clone()).expect("RSA key should convert");
+            let mut signer =
+                Signer::new(MessageDigest::sha256(), &key).expect("signer should be created");
+            signer
+                .update(&ssv_message.as_ssz_bytes())
+                .expect("signer should take the message");
+            let signature = signer
+                .sign_to_vec()
+                .expect("Failed to sign message")
+                .try_into()
+                .expect("Signature should be 256 bytes");
+            SignedSSVMessage::new(vec![signature], vec![OWN_OPERATOR], ssv_message, vec![])
+                .expect("SignedSSVMessage should be created")
+        }
+
+        /// The messages this node publishes for the duty: one consensus message and one
+        /// partial signature packet, the two kinds `record_outbound` handles.
+        fn published_messages(&self) -> [(&'static str, SignedSSVMessage); 2] {
+            [
+                ("prepare", self.signed_prepare()),
+                ("post-consensus", self.signed_post_consensus()),
+            ]
+        }
+
+        /// Validates `message` as delivered by `received_from`.
+        fn deliver(&self, message: &SignedSSVMessage, received_from: PeerId) -> ValidationResult {
+            self.validator.validate(
+                &message.as_ssz_bytes(),
+                &TopicContext::SkipValidation,
+                received_from,
+            )
+        }
+    }
+
+    /// A copy of a message this node published, relayed back by a peer, is a repeat the peer
+    /// is not at fault for. Without the outbound record it would be accepted as new and
+    /// forwarded a second time (see the control test below).
+    #[test]
+    fn test_validator_ignores_own_published_message_relayed_back() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+
+        for (name, message) in fixture.published_messages() {
+            // Act: publish the message, then a peer relays it back.
+            OutboundRecorder::record_outbound(&*fixture.validator, &message);
+            let result = fixture.deliver(&message, PeerId::random());
+
+            // Assert
+            assert!(
+                matches!(
+                    result.as_result(),
+                    Err(ValidationFailure::RelayedDuplicateMessage { .. })
+                ),
+                "own {name} relayed back: {result:?}"
+            );
+            assert_eq!(
+                MessageAcceptance::from(&result),
+                MessageAcceptance::Ignore,
+                "own {name} relayed back must be ignored"
+            );
+        }
+    }
+
+    /// Control for the test above: the same messages are fully valid, so only the outbound
+    /// record makes the relayed copy a repeat.
+    #[test]
+    fn test_validator_accepts_same_message_without_outbound_record() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+
+        for (name, message) in fixture.published_messages() {
+            // Act: a peer delivers the message, which was never recorded as published.
+            let result = fixture.deliver(&message, PeerId::random());
+
+            // Assert
+            assert!(
+                result.as_result().is_ok(),
+                "{name} that was not recorded as published: {result:?}"
+            );
+            assert_eq!(
+                MessageAcceptance::from(&result),
+                MessageAcceptance::Accept,
+                "{name} that was not recorded as published must be accepted"
+            );
+        }
+    }
+
+    /// Recognises the failure a case of a table-driven test expects.
+    type IsExpectedFailure = fn(&ValidationFailure) -> bool;
+
+    /// The peer handed to `Validator::validate` is the one the repeat verdict is decided on:
+    /// the peer that delivered the accepted copy is rejected for a repeat, any other peer is
+    /// ignored.
+    #[test]
+    fn test_validator_repeat_verdict_depends_on_delivering_peer() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+
+        let cases: [(&str, SignedSSVMessage, IsExpectedFailure); 2] = [
+            ("prepare", fixture.signed_prepare(), |failure| {
+                matches!(failure, ValidationFailure::DuplicatedMessage { .. })
+            }),
+            (
+                "post-consensus",
+                fixture.signed_post_consensus(),
+                |failure| {
+                    matches!(
+                        failure,
+                        ValidationFailure::InvalidPartialSignatureTypeCount { .. }
+                    )
+                },
+            ),
+        ];
+
+        for (name, message, is_same_peer_repeat) in cases {
+            // Act
+            let first = fixture.deliver(&message, peer_a);
+            let relayed = fixture.deliver(&message, peer_b);
+            let repeated = fixture.deliver(&message, peer_a);
+
+            // Assert
+            assert!(first.as_result().is_ok(), "first {name}: {first:?}");
+            assert!(
+                matches!(
+                    relayed.as_result(),
+                    Err(ValidationFailure::RelayedDuplicateMessage { .. })
+                ),
+                "{name} relayed by another peer: {relayed:?}"
+            );
+            assert_eq!(
+                MessageAcceptance::from(&relayed),
+                MessageAcceptance::Ignore,
+                "{name} relayed by another peer must be ignored"
+            );
+            assert!(
+                repeated.as_result().is_err_and(is_same_peer_repeat),
+                "{name} repeated by the delivering peer: {repeated:?}"
+            );
+            assert_eq!(
+                MessageAcceptance::from(&repeated),
+                MessageAcceptance::Reject,
+                "{name} repeated by the delivering peer must be rejected"
+            );
         }
     }
 

@@ -60,8 +60,11 @@ pub(crate) fn validate_consensus_message(
         validation_context.operator_pub_keys,
     )?;
 
-    duty_state
-        .update_for_consensus_message(validation_context.signed_ssv_message, &consensus_message);
+    duty_state.update_for_consensus_message(
+        validation_context.signed_ssv_message,
+        &consensus_message,
+        Some(validation_context.received_from),
+    );
 
     // Return the validated message
     Ok(ValidatedSSVMessage::QbftMessage(consensus_message))
@@ -286,12 +289,11 @@ pub(crate) fn validate_qbft_logic(
                     return Err(ValidationFailure::DifferentProposalData);
                 }
 
-                signer_state
-                    .message_counts
-                    .validate_consensus_message_limits(
-                        signed_ssv_message,
-                        consensus_message.qbft_message_type,
-                    )?;
+                signer_state.validate_consensus_message_limits(
+                    signed_ssv_message,
+                    consensus_message.qbft_message_type,
+                    &validation_context.received_from,
+                )?;
             }
         } else if signers.len() > 1 {
             // Rule: Decided msg can't have the same signers as previously sent before for the same
@@ -500,6 +502,7 @@ mod tests {
     };
 
     use bls::{Hash256, PublicKeyBytes};
+    use libp2p::PeerId;
     use openssl::hash::MessageDigest;
     use ssv_types::{
         OperatorId, RSA_SIGNATURE_SIZE, ValidatorIndex, VariableList,
@@ -512,10 +515,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        LATE_MESSAGE_MARGIN, LATE_SLOT_ALLOWANCE, ValidatedSSVMessage, duty_limit,
+        LATE_MESSAGE_MARGIN, LATE_SLOT_ALLOWANCE, MessageAcceptance, ValidatedSSVMessage,
+        duty_limit,
         tests::{
             FOUR_NODE_COMMITTEE, SINGLE_NODE_COMMITTEE, create_committee_info,
             create_operator_pub_keys, generate_random_rsa_public_keys, generate_test_key_pair,
+            test_peer,
         },
         validate_ssv_message,
     };
@@ -600,6 +605,7 @@ mod tests {
             signed_ssv_message: &signed_message,
             committee_info: &committee_info,
             role,
+            received_from: test_peer(),
             received_at: UNIX_EPOCH + slot_clock.now_duration().unwrap(),
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -741,6 +747,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Committee,
+            received_from: test_peer(),
             received_at: now + slot_duration,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -780,6 +787,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Committee,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -842,6 +850,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Committee,
+            received_from: test_peer(),
             received_at,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -896,6 +905,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Committee,
+            received_from: test_peer(),
             received_at: now + slot_duration - FAST_SENDER_EARLINESS,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -944,6 +954,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Proposer, // Proposer role has TTL = 1 + LATE_SLOT_ALLOWANCE + LATE_MESSAGE_MARGIN. To be late for slot 1, we need to add more 2 seconds (2 * slot duration).
+            received_from: test_peer(),
             received_at: now
                 .checked_add(Duration::from_secs(1 + LATE_SLOT_ALLOWANCE + 2))
                 .unwrap()
@@ -998,6 +1009,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Committee,
+            received_from: test_peer(),
             received_at: SystemTime::now(),
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -1901,6 +1913,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::AggregatorCommittee,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -1923,7 +1936,7 @@ mod tests {
             vec![],
             vec![],
         );
-        duty_state.update_for_consensus_message(&dummy_signed_msg, &dummy_qbft);
+        duty_state.update_for_consensus_message(&dummy_signed_msg, &dummy_qbft, Some(test_peer()));
 
         // Now validate a consensus message for height 1 (which is "old")
         let result = validate_qbft_message_by_duty_logic(
@@ -1948,6 +1961,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::Proposer, // Proposer role should NOT skip the check
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2026,6 +2040,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::VoluntaryExit,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2078,6 +2093,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::PTCAttester,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2151,6 +2167,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role: Role::ProposerPreferences,
+            received_from: test_peer(),
             received_at: now,
             slots_per_epoch: SLOTS_PER_EPOCH,
             epochs_per_sync_committee_period: 256,
@@ -2219,6 +2236,7 @@ mod tests {
             signed_ssv_message: &signed_msg,
             committee_info: &committee_info,
             role,
+            received_from: test_peer(),
             received_at: now + slot_duration,
             slots_per_epoch: 32,
             epochs_per_sync_committee_period: 256,
@@ -2329,5 +2347,97 @@ mod tests {
             },
             "RoleNotActiveAfterEthFork (ValidatorRegistration consensus message post-Gloas)",
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Peer-aware repeat verdict tests
+    // ---------------------------------------------------------------------
+
+    /// Height of the repeated message, the current slot of the test clock.
+    const REPEAT_HEIGHT: u64 = 1;
+    /// Round-1 leader of `REPEAT_HEIGHT` in the four-operator committee before Boole, so that
+    /// the repeated proposal passes the leader check.
+    const REPEAT_SIGNER: OperatorId = OperatorId(2);
+
+    /// One correctly signed single-signer message arrives several times through the complete
+    /// consensus path, against one `DutyState`. The deliveries differ only in the peer: the
+    /// first copy is accepted, a copy from another peer is an honest relay (Ignore), and a
+    /// second copy from the peer that delivered the first is that peer's fault (Reject).
+    #[test]
+    fn test_consensus_message_repeat_verdict_depends_on_delivering_peer() {
+        // Arrange: one signer key, committee and clock for every message type.
+        let committee_info = create_committee_info(FOUR_NODE_COMMITTEE);
+        let (private_key, public_key) = generate_test_key_pair();
+        let operator_pub_keys = HashMap::from([(REPEAT_SIGNER, public_key)]);
+        let slot_clock =
+            ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12));
+        slot_clock.set_slot(REPEAT_HEIGHT);
+        let received_at = UNIX_EPOCH + slot_clock.now_duration().unwrap();
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+
+        for msg_type in [
+            QbftMessageType::Proposal,
+            QbftMessageType::Prepare,
+            QbftMessageType::Commit,
+            QbftMessageType::RoundChange,
+        ] {
+            let message = QbftMessageBuilder::new(Role::Committee, msg_type)
+                .with_height(REPEAT_HEIGHT)
+                .build();
+            let signed_message = create_signed_consensus_message(
+                message,
+                vec![REPEAT_SIGNER],
+                vec![],
+                vec![private_key.clone()],
+            );
+            let mut duty_state = DutyState::new(64);
+            let mut deliver = |received_from: PeerId| {
+                validate_consensus_message(
+                    ValidationContext {
+                        signed_ssv_message: &signed_message,
+                        committee_info: &committee_info,
+                        role: Role::Committee,
+                        received_from,
+                        received_at,
+                        slots_per_epoch: 32,
+                        epochs_per_sync_committee_period: 256,
+                        sync_committee_size: 512,
+                        slot_clock: slot_clock.clone(),
+                        operator_pub_keys: &operator_pub_keys,
+                        fork_schedule: generate_fork_schedule(),
+                        spec: spec_with_gloas(None),
+                    },
+                    &mut duty_state,
+                    Arc::new(MockDutiesProvider::default()),
+                )
+            };
+
+            // Act
+            let first = deliver(peer_a);
+            let relayed = deliver(peer_b);
+            let relayed_again = deliver(peer_b);
+            let repeated = deliver(peer_a);
+
+            // Assert: an ignored relay is not recorded, so relaying twice stays an honest relay.
+            assert_qbft_message_accepted(first, &format!("first copy of {msg_type:?}"));
+            for relayed in [relayed, relayed_again] {
+                assert_validation_error(
+                    relayed,
+                    |failure| {
+                        matches!(failure, ValidationFailure::RelayedDuplicateMessage { .. })
+                            && MessageAcceptance::from(failure) == MessageAcceptance::Ignore
+                    },
+                    &format!("RelayedDuplicateMessage as Ignore ({msg_type:?} from another peer)"),
+                );
+            }
+            assert_validation_error(
+                repeated,
+                |failure| {
+                    matches!(failure, ValidationFailure::DuplicatedMessage { .. })
+                        && MessageAcceptance::from(failure) == MessageAcceptance::Reject
+                },
+                &format!("DuplicatedMessage as Reject ({msg_type:?} from the delivering peer)"),
+            );
+        }
     }
 }

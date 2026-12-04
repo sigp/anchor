@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use database::OwnOperatorId;
-use message_validator::validate_outbound_message;
+use message_validator::{OutboundRecorder, validate_outbound_message};
 use openssl::{
     hash::MessageDigest,
     pkey::{PKey, Private},
@@ -32,6 +32,9 @@ pub struct NetworkMessageSenderConfig<S: SlotClock> {
     pub operator_id: OwnOperatorId,
     pub is_synced: watch::Receiver<bool>,
     pub subnet_service: Arc<SubnetService<S>>,
+    /// Told about every message handed to the network, so the gossip validator recognises a
+    /// copy that a peer relays back.
+    pub outbound_recorder: Arc<dyn OutboundRecorder>,
 }
 
 pub struct NetworkMessageSender<S: SlotClock> {
@@ -42,6 +45,7 @@ pub struct NetworkMessageSender<S: SlotClock> {
     operator_id: OwnOperatorId,
     is_synced: watch::Receiver<bool>,
     subnet_service: Arc<SubnetService<S>>,
+    outbound_recorder: Arc<dyn OutboundRecorder>,
 }
 
 impl<S: SlotClock + 'static> MessageSender for Arc<NetworkMessageSender<S>> {
@@ -127,6 +131,7 @@ impl<S: SlotClock + 'static> NetworkMessageSender<S> {
             operator_id: config.operator_id,
             is_synced: config.is_synced,
             subnet_service: config.subnet_service,
+            outbound_recorder: config.outbound_recorder,
         }))
     }
 
@@ -166,7 +171,10 @@ impl<S: SlotClock + 'static> NetworkMessageSender<S> {
             .topic_for_subnet_at_slot(subnet, message_slot);
 
         match self.network_tx.try_send((topic.clone(), message_bytes)) {
-            Ok(_) => trace!(?subnet, %topic, "Successfully sent message to network"),
+            Ok(_) => {
+                self.outbound_recorder.record_outbound(&message);
+                trace!(?subnet, %topic, "Successfully sent message to network")
+            }
             Err(TrySendError::Closed(_)) => warn!("Network queue closed (shutting down?)"),
             Err(TrySendError::Full(_)) => warn!("Network queue full, unable to send message!"),
         }
