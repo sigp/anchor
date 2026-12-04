@@ -116,6 +116,7 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
                     ValidationResult::Success(message) => message,
                     ValidationResult::PreDecodeFailure(failure) => {
                         debug!(
+                            peer_id = %propagation_source,
                             msg = hex::encode(&message.data),
                             ?failure,
                             "Validation failure"
@@ -123,7 +124,7 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
                         return
                     }
                     ValidationResult::PostDecodeFailure(failure, msg) => {
-                        debug!(%msg, ?failure, "Validation failure");
+                        debug!(peer_id = %propagation_source, %msg, ?failure, "Validation failure");
                         return
                     }
                 };

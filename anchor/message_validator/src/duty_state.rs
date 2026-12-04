@@ -316,8 +316,10 @@ pub(crate) struct SignerState {
     /// delivered it and including the messages this node published itself.
     pub(crate) message_counts: MessageCounts,
     /// The same counts split by the peer that delivered each accepted message. A repeat from
-    /// the peer that delivered the first copy is that peer's fault; a repeat from any other
-    /// peer is an honest relay of a message this node already has. Boxed and lazily allocated
+    /// the peer that delivered the accepted message is that peer's fault; a repeat from any
+    /// other peer is not evidence against that peer. The check compares message type, not
+    /// content, and runs before the signature is verified, so the repeat may be a relay of the
+    /// accepted message or a different message of the same type. Boxed and lazily allocated
     /// so that an empty ring entry pays one pointer. At most one entry per counter, because
     /// `message_counts` admits one message per counter.
     peer_counts: Option<Box<PeerCounts>>,
@@ -805,10 +807,11 @@ mod tests {
 
     // ==================== Peer-aware repeat verdicts ====================
     //
-    // A repeat of a counted message is the delivering peer's fault only if that same peer
-    // delivered the accepted copy (Reject). From any other peer it is an honest relay of a message
-    // this node already has (Ignore), and so is a copy of a message this node published itself,
-    // which is recorded with no peer.
+    // A repeat of a counted message type is the delivering peer's fault only if that same peer
+    // delivered the accepted message (Reject). From any other peer it is not evidence against
+    // that peer (Ignore): it may be a relay of the accepted message or a different message of the
+    // same type. The same holds for a repeat of a message this node published itself, which is
+    // recorded with no peer.
 
     /// The signer whose messages the repeat-verdict tests record.
     const SIGNER: OperatorId = OperatorId(1);

@@ -200,8 +200,8 @@ pub enum ValidationFailure {
     /// A repeat that is not the delivering peer's fault. Ignore-class.
     ///
     /// - Counted message types: a message of a type already accepted for the signer in this slot
-    ///   and round, delivered by a peer other than the one that delivered the first copy. The same
-    ///   peer repeating it is `DuplicatedMessage` or `InvalidPartialSignatureTypeCount`.
+    ///   and round, delivered by a peer other than the one that delivered the accepted message. The
+    ///   same peer repeating it is `DuplicatedMessage` or `InvalidPartialSignatureTypeCount`.
     /// - Root-budgeted kinds: any repeat of a signing root already recorded for the message's
     ///   (`MessageId`, operator, slot, partial-signature kind), regardless of the propagation peer
     ///   (SIP-94 §7).
@@ -1929,11 +1929,15 @@ mod tests {
     const OTHER_OPERATORS: std::ops::RangeInclusive<u64> = 2..=4;
 
     /// A real `Validator` over an in-memory database holding one four-operator committee with
-    /// one validator. `OWN_OPERATOR` is registered with the key the fixture signs with.
+    /// one validator. Every operator is registered with a key the fixture signs with:
+    /// `OWN_OPERATOR` for the messages this node publishes, the whole committee for a decided
+    /// commit.
     struct OwnPublishFixture {
         validator: Arc<Validator<ManualSlotClock, MockDutiesProvider>>,
         message_id: MessageId,
+        proposer_message_id: MessageId,
         private_key: Rsa<Private>,
+        other_private_keys: Vec<Rsa<Private>>,
         // Keep the network state, the fork lifecycle and the spawned tasks alive.
         _database: NetworkDatabase,
         _lifecycle_tx: watch::Sender<ForkLifecycle>,
@@ -1950,7 +1954,16 @@ mod tests {
                 OWN_OPERATOR,
                 Default::default(),
             )];
-            operators.extend(OTHER_OPERATORS.map(generators::operator::with_id));
+            let mut other_private_keys = vec![];
+            for id in OTHER_OPERATORS {
+                let (private_key, public_key) = generate_test_key_pair();
+                operators.push(Operator::new_with_pubkey(
+                    public_key,
+                    OperatorId(id),
+                    Default::default(),
+                ));
+                other_private_keys.push(private_key);
+            }
             let cluster = generators::cluster::with_operators(&operators);
             let (validator_metadata, shares) =
                 generators::validator::with_consistent_shares(&cluster);
@@ -2018,7 +2031,13 @@ mod tests {
                     Role::Committee,
                     &DutyExecutor::Committee(cluster.committee_id()),
                 ),
+                proposer_message_id: MessageId::new(
+                    &DomainType::default(),
+                    Role::Proposer,
+                    &DutyExecutor::Validator(validator_metadata.public_key),
+                ),
                 private_key,
+                other_private_keys,
                 _database: database,
                 _lifecycle_tx: lifecycle_tx,
                 _runtime: runtime,
@@ -2037,6 +2056,42 @@ mod tests {
                 vec![],
                 vec![self.private_key.clone()],
             )
+        }
+
+        /// This node's round-1 prepare for the proposer duty of `slot`. Unlike the committee
+        /// role of the other messages, the proposer role is one whose slots must not go
+        /// backwards.
+        fn signed_proposer_prepare(&self, slot: Slot) -> SignedSSVMessage {
+            let qbft_message = QbftMessageBuilder::new(Role::Proposer, QbftMessageType::Prepare)
+                .with_identifier(self.proposer_message_id.clone())
+                .with_height(slot.as_u64())
+                .build();
+            create_signed_consensus_message(
+                qbft_message,
+                vec![OWN_OPERATOR],
+                vec![],
+                vec![self.private_key.clone()],
+            )
+        }
+
+        /// The decided round-1 commit for `OWN_PUBLISH_SLOT`, signed by the whole committee
+        /// with `OWN_OPERATOR` first.
+        fn signed_decided_commit(&self) -> SignedSSVMessage {
+            let full_data = vec![1];
+            let mut qbft_message =
+                QbftMessageBuilder::new(Role::Committee, QbftMessageType::Commit)
+                    .with_identifier(self.message_id.clone())
+                    .with_height(OWN_PUBLISH_SLOT.as_u64())
+                    .build();
+            qbft_message.root = Hash256::from(hash_data(&full_data));
+            let signers = std::iter::once(OWN_OPERATOR)
+                .chain(OTHER_OPERATORS.map(OperatorId))
+                .collect();
+            let private_keys = std::iter::once(&self.private_key)
+                .chain(&self.other_private_keys)
+                .cloned()
+                .collect();
+            create_signed_consensus_message(qbft_message, signers, full_data, private_keys)
         }
 
         /// This node's post-consensus partial signature packet for `OWN_PUBLISH_SLOT`.
@@ -2143,6 +2198,111 @@ mod tests {
                 "{name} that was not recorded as published must be accepted"
             );
         }
+    }
+
+    /// The outbound record keeps the signers of a decided commit this node published, so a
+    /// decided commit with the same signers that a peer delivers afterwards is a repeat the
+    /// peer is not at fault for. Without the record it would be accepted as new (see the
+    /// control test below).
+    #[test]
+    fn test_validator_ignores_decided_commit_with_signers_of_own_published_one() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+        let message = fixture.signed_decided_commit();
+
+        // Act: publish the decided commit, then a peer relays it back.
+        OutboundRecorder::record_outbound(&*fixture.validator, &message);
+        let result = fixture.deliver(&message, PeerId::random());
+
+        // Assert
+        assert!(
+            matches!(
+                result.as_result(),
+                Err(ValidationFailure::DecidedWithSameSigners)
+            ),
+            "own decided commit relayed back: {result:?}"
+        );
+        assert_eq!(
+            MessageAcceptance::from(&result),
+            MessageAcceptance::Ignore,
+            "own decided commit relayed back must be ignored"
+        );
+    }
+
+    /// Control for the test above: the same decided commit is fully valid, so only the
+    /// outbound record makes the relayed copy a repeat.
+    #[test]
+    fn test_validator_accepts_decided_commit_without_outbound_record() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+        let message = fixture.signed_decided_commit();
+
+        // Act: a peer delivers the decided commit, which was never recorded as published.
+        let result = fixture.deliver(&message, PeerId::random());
+
+        // Assert
+        assert!(
+            result.as_result().is_ok(),
+            "decided commit that was not recorded as published: {result:?}"
+        );
+        assert_eq!(
+            MessageAcceptance::from(&result),
+            MessageAcceptance::Accept,
+            "decided commit that was not recorded as published must be accepted"
+        );
+    }
+
+    /// The outbound record advances this operator's latest slot in a role whose slots must
+    /// not go backwards, so a message it signed for an earlier slot that a peer delivers
+    /// afterwards is stale, which the peer is not at fault for. Without the record it would
+    /// be accepted (see the control test below).
+    #[test]
+    fn test_validator_ignores_earlier_slot_message_after_own_publish_for_later_slot() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+        let published = fixture.signed_proposer_prepare(OWN_PUBLISH_SLOT + 1);
+        let earlier = fixture.signed_proposer_prepare(OWN_PUBLISH_SLOT);
+
+        // Act: publish for the later slot, then a peer delivers the earlier slot's message.
+        OutboundRecorder::record_outbound(&*fixture.validator, &published);
+        let result = fixture.deliver(&earlier, PeerId::random());
+
+        // Assert
+        assert!(
+            matches!(
+                result.as_result(),
+                Err(ValidationFailure::SlotAlreadyAdvanced { .. })
+            ),
+            "earlier slot's message after own publish for a later slot: {result:?}"
+        );
+        assert_eq!(
+            MessageAcceptance::from(&result),
+            MessageAcceptance::Ignore,
+            "earlier slot's message after own publish for a later slot must be ignored"
+        );
+    }
+
+    /// Control for the test above: the same earlier slot's message is fully valid, so only
+    /// the outbound record for the later slot makes it stale.
+    #[test]
+    fn test_validator_accepts_earlier_slot_message_without_outbound_record() {
+        // Arrange
+        let fixture = OwnPublishFixture::new();
+        let earlier = fixture.signed_proposer_prepare(OWN_PUBLISH_SLOT);
+
+        // Act: a peer delivers the message, and nothing was recorded as published.
+        let result = fixture.deliver(&earlier, PeerId::random());
+
+        // Assert
+        assert!(
+            result.as_result().is_ok(),
+            "earlier slot's message with no later slot recorded as published: {result:?}"
+        );
+        assert_eq!(
+            MessageAcceptance::from(&result),
+            MessageAcceptance::Accept,
+            "earlier slot's message with no later slot recorded as published must be accepted"
+        );
     }
 
     /// Recognises the failure a case of a table-driven test expects.
