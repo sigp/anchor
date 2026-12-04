@@ -170,6 +170,12 @@ impl MessageId {
         self.0[4..8].try_into().ok()
     }
 
+    /// Returns true if the 16 bytes before a committee ID are all zero. For validator roles
+    /// these bytes are part of the public key.
+    pub fn has_zero_committee_padding(&self) -> bool {
+        self.0[8..24].iter().all(|&byte| byte == 0)
+    }
+
     pub fn duty_executor(&self) -> Option<DutyExecutor> {
         // which kind of executor we need to get depends on the role
         match self.role()? {
@@ -312,6 +318,43 @@ mod tests {
         assert_eq!(msg_id.domain(), domain);
         assert_eq!(msg_id.role(), Some(Role::Aggregator));
         assert_eq!(msg_id.duty_executor(), Some(duty_executor));
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // Committee Padding Tests
+    // ═══════════════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn has_zero_committee_padding_pins_bytes_8_to_24() {
+        // A committee message ID keeps its committee ID in bytes [24..56] and leaves bytes
+        // [8..24] as padding. The domain and committee ID are nonzero here, so a check that
+        // reads either of them fails on the unmodified ID.
+        let msg_id = MessageId::new(
+            &DomainType([0xAA, 0xBB, 0xCC, 0xDD]),
+            Role::Committee,
+            &DutyExecutor::Committee(CommitteeId([0x11; 32])),
+        );
+        assert!(
+            msg_id.has_zero_committee_padding(),
+            "MessageId::new must leave the committee padding zeroed"
+        );
+
+        // Flip one byte at a time at the edges of the padding. The role is not consulted, so
+        // byte 7 (zero for `Role::Committee`) is a valid probe for the lower bound.
+        for (index, expected) in [
+            (7, true),   // last role byte, just below the padding
+            (8, false),  // first padding byte
+            (23, false), // last padding byte
+        ] {
+            let mut bytes: [u8; MESSAGE_ID_LEN] = msg_id.clone().into();
+            bytes[index] ^= 0xFF;
+
+            assert_eq!(
+                MessageId::from(bytes).has_zero_committee_padding(),
+                expected,
+                "flipping byte {index} must leave has_zero_committee_padding() == {expected}"
+            );
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════════
