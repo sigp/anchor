@@ -651,6 +651,26 @@ mod tests {
     }
 
     #[test]
+    fn inbound_round_cap_is_inclusive_for_committee_aggregation_and_contribution() {
+        // At these Gloas times both the cap and the next round fit the spread.
+        for (role, cap, elapsed_ms) in [
+            (Role::Committee, 12, 382_000),
+            (Role::Aggregator, 12, 382_000),
+            (Role::SyncCommittee, 6, 16_000),
+        ] {
+            let at_cap = validate_signed_commit_at(role, 32, elapsed_ms, cap, Some(1), 1);
+            let above_cap = validate_signed_commit_at(role, 32, elapsed_ms, cap + 1, Some(1), 1);
+
+            assert_qbft_message_accepted(at_cap, &format!("{role:?} round {cap}"));
+            assert_validation_error(
+                above_cap,
+                |failure| matches!(failure, ValidationFailure::RoundTooHigh),
+                "RoundTooHigh",
+            );
+        }
+    }
+
+    #[test]
     fn round_spread_uses_the_duty_slot_fork_after_activation() {
         // Slot 31 is Fulu, even though the message arrives during slot 32 at +13.5s.
         // With the Fulu head start round 3 just fits. A Gloas estimate would exclude it.

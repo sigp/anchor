@@ -22,6 +22,8 @@ use types::Hash256;
 
 use super::*;
 
+mod local_cutoff;
+
 // HELPER FUNCTIONS FOR TESTS
 
 /// Enable debug logging for tests

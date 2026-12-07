@@ -18,7 +18,7 @@ use ssv_types::{
     },
     get_f,
     message::{MsgType, SSVMessage, SignedSSVMessage},
-    msgid::MessageId,
+    msgid::{MessageId, Role},
     try_to_variable_list,
 };
 use ssz::{Decode, Encode};
@@ -244,10 +244,25 @@ where
         self.state.kind()
     }
 
-    // Shifts this instance into a new round>
-    fn set_round(&mut self, new_round: Round) {
-        self.current_round.set(new_round);
-        self.start_round();
+    fn uses_local_cutoff(&self) -> bool {
+        matches!(
+            self.identifier.role(),
+            Some(Role::Committee | Role::Aggregator)
+        )
+    }
+
+    /// Record the selected round. At the SIP-105 cutoff the instance completes
+    /// before it schedules or sends anything for that round.
+    fn advance_to_round(&mut self, round: Round) -> bool {
+        const CUTOFF_ROUND: usize = 12;
+        self.current_round = round;
+        if round.get() >= CUTOFF_ROUND && self.uses_local_cutoff() {
+            self.proposal_accepted_for_current_round = false;
+            self.state = InstanceState::Complete;
+            self.completed = Some(Completed::TimedOut);
+            return false;
+        }
+        true
     }
 
     // Get the aggregated commit message, if it exists
@@ -537,6 +552,10 @@ where
 
     /// Receive a new message from the network
     pub fn receive(&mut self, wrapped_msg: WrappedQbftMessage) -> Result<(), QbftError> {
+        // Initialization may replay more messages before the manager observes completion.
+        if self.completed.is_some() && self.uses_local_cutoff() {
+            return Ok(());
+        }
         // Perform base qbft relevant verification on the message
         let (validated_msg, signer) = self.validate_message(&wrapped_msg)?;
 
@@ -618,7 +637,9 @@ where
         // If this is a future round proposal, update our round to match
         if round > self.current_round {
             debug!(old_round = ?self.current_round, new_round = ?round, "Updating to future round from proposal");
-            self.current_round = round;
+            if !self.advance_to_round(round) {
+                return Ok(());
+            }
         }
 
         // Accept this proposal
@@ -1159,10 +1180,10 @@ where
             debug!(round = *round, "Round change quorum reached");
 
             // We have reached consensus on a round change, we can start a new round now
-            self.state = InstanceState::RoundChangeConsensus;
-
-            // The round change messages is round + 1, so this is the next round we want to use
-            self.set_round(round);
+            if self.advance_to_round(round) {
+                self.state = InstanceState::RoundChangeConsensus;
+                self.start_round();
+            }
         } else {
             // 2. If we receive f+1 round change messages, we need to send our own round-change
             //    message
@@ -1175,8 +1196,10 @@ where
             if let Some(round) = round
                 && round > self.current_round
             {
+                if !self.advance_to_round(round) {
+                    return Ok(());
+                }
                 self.state = InstanceState::SentRoundChange;
-                self.current_round = round;
                 self.proposal_accepted_for_current_round = false;
                 self.send_round_change(Hash256::default())?;
             }
@@ -1223,6 +1246,9 @@ where
 
     // End the current round and move to the next one, if possible.
     pub fn end_round(&mut self) {
+        if self.completed.is_some() && self.uses_local_cutoff() {
+            return;
+        }
         debug!(round = *self.current_round, "Incrementing round");
         let Some(next_round) = self.current_round.next() else {
             self.state = InstanceState::Complete;
@@ -1237,7 +1263,9 @@ where
         }
 
         // Bump the current round
-        self.current_round = next_round;
+        if !self.advance_to_round(next_round) {
+            return;
+        }
 
         // Set the state so SendRoundChange so we include Round + 1 in message
         self.state = InstanceState::SentRoundChange;

@@ -287,3 +287,131 @@ fn cumulative_timeout(max_rounds: usize) -> Duration {
     }
     total
 }
+
+/// Replay and live delivery must agree on which terminal event wins. A round-11
+/// decision is published only if it precedes the peer-driven cutoff.
+#[tokio::test(start_paused = true)]
+async fn test_cutoff_and_decision_preserve_delivery_order() {
+    for buffered in [true, false] {
+        for decided_first in [true, false] {
+            check_cutoff_and_decision_order(buffered, decided_first).await;
+        }
+    }
+}
+
+async fn check_cutoff_and_decision_order(buffered: bool, decided_first: bool) {
+    let (sender_tx, mut sender_rx) = unbounded_channel();
+    let (message_tx, message_rx) = unbounded_channel();
+    let (result_tx, result_rx) = oneshot::channel();
+    let local = OperatorId(4); // Not the round-1 leader.
+    let task = tokio::spawn(qbft_instance::<BeaconVote>(
+        message_rx,
+        Arc::new(MockMessageSender::new(sender_tx, local)),
+    ));
+
+    let now = Instant::now();
+    let vote = setup::generate_test_data(0).0;
+    let id = MessageId::new(
+        &DomainType::default(),
+        Role::Committee,
+        &DutyExecutor::Committee(CommitteeId::default()),
+    );
+    let mut events = vec![
+        cutoff_peer_message(&id, QbftMessageType::RoundChange, 12, &[1], None),
+        cutoff_peer_message(&id, QbftMessageType::RoundChange, 12, &[2], None),
+    ];
+    let decision = cutoff_peer_message(&id, QbftMessageType::Commit, 11, &[1, 2, 3], Some(&vote));
+    events.insert(if decided_first { 0 } else { events.len() }, decision);
+    let init = QbftMessageKind::Initialize(QbftInitialization {
+        initial: vote.clone(),
+        validator: Box::new(NoDataValidation),
+        message_id: id,
+        timeout_mode: TimeoutMode::SlotTime {
+            round_deadline_origin: now,
+        },
+        config: qbft::ConfigBuilder::new(local, 0.into(), (1..=4).map(OperatorId).collect())
+            .with_max_rounds(12)
+            .build()
+            .unwrap(),
+        on_completed: result_tx,
+    });
+    events.insert(if buffered { events.len() } else { 0 }, init);
+
+    for kind in events {
+        message_tx
+            .send(crate::QbftMessage {
+                kind,
+                drop_on_finish: None,
+            })
+            .unwrap();
+    }
+    let result = result_rx.await.unwrap();
+    assert_eq!(
+        Instant::now(),
+        now,
+        "completion must precede any round timer"
+    );
+    drop(message_tx);
+    task.await.unwrap();
+
+    if decided_first {
+        assert!(matches!(result, Completed::Success(ref value) if value == &vote));
+        let sent = sender_rx.try_recv().expect("decision should be relayed");
+        assert_eq!(
+            sent.operator_ids(),
+            &[OperatorId(1), OperatorId(2), OperatorId(3)]
+        );
+    } else {
+        assert!(
+            matches!(result, Completed::TimedOut),
+            "{result:?}, buffered={buffered}"
+        );
+    }
+    assert!(
+        sender_rx.try_recv().is_err(),
+        "unexpected cutoff-round output"
+    );
+}
+
+fn cutoff_peer_message(
+    id: &MessageId,
+    kind: QbftMessageType,
+    round: u64,
+    signers: &[u64],
+    data: Option<&BeaconVote>,
+) -> QbftMessageKind<BeaconVote> {
+    use ssv_types::{
+        RSA_SIGNATURE_SIZE,
+        consensus::QbftData,
+        message::{MsgType, SSVMessage},
+    };
+    use ssz::Encode;
+
+    let qbft_message = QbftMessage {
+        qbft_message_type: kind,
+        height: 0,
+        round,
+        identifier: id.into(),
+        root: data.map(QbftData::hash).unwrap_or_default(),
+        data_round: 0,
+        round_change_justification: Default::default(),
+        prepare_justification: Default::default(),
+    };
+    let ssv = SSVMessage::new(
+        MsgType::SSVConsensusMsgType,
+        id.clone(),
+        qbft_message.as_ssz_bytes(),
+    )
+    .unwrap();
+    let signed_message = SignedSSVMessage::new(
+        vec![[0; RSA_SIGNATURE_SIZE]; signers.len()],
+        signers.iter().copied().map(OperatorId).collect(),
+        ssv,
+        data.map(Encode::as_ssz_bytes).unwrap_or_default(),
+    )
+    .unwrap();
+    QbftMessageKind::NetworkMessage(WrappedQbftMessage {
+        signed_message,
+        qbft_message,
+    })
+}
