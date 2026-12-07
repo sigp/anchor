@@ -57,7 +57,7 @@ use tokio::{
     time::{Instant, interval, sleep},
 };
 use tracing::{debug, error, info, warn};
-use types::{Epoch, EthSpec, Hash256, Slot};
+use types::{Epoch, EthSpec, GasLimitSchedule, Hash256, Slot};
 use validator_metrics::set_gauge;
 use validator_services::{
     attestation_service::AttestationServiceBuilder,
@@ -100,6 +100,31 @@ const MAX_HEAD_EVENT_QUEUE_LEN: usize = 1_024;
 const MAX_PAYLOAD_AVAILABLE_EVENT_QUEUE_LEN: usize = 1_024;
 
 pub struct Client {}
+
+fn warn_gas_limit_above_schedule(
+    configured_gas_limit: u64,
+    schedule: &GasLimitSchedule,
+    epoch: Epoch,
+) {
+    let exceeded = schedule
+        .entry_for_epoch(epoch)
+        .filter(|entry| configured_gas_limit > entry.gas_limit)
+        .or_else(|| {
+            schedule
+                .as_vec()
+                .iter()
+                .rev()
+                .find(|entry| entry.epoch > epoch && configured_gas_limit > entry.gas_limit)
+        });
+    if let Some(entry) = exceeded {
+        warn!(
+            configured_gas_limit,
+            scheduled_gas_limit = entry.gas_limit,
+            activation_epoch = %entry.epoch,
+            "Configured gas limit exceeds the SSV schedule; honoring the override"
+        );
+    }
+}
 
 fn local_proposer_assignment_at_slot(
     proposers: &HashMap<Epoch, (Hash256, Vec<ProposerData>)>,
@@ -155,6 +180,7 @@ impl Client {
 
         // Create shared fork schedule for fork-aware components
         let fork_schedule = Arc::new(config.global_config.ssv_network.fork_schedule.clone());
+        let gas_limit_schedule = &config.global_config.ssv_network.gas_limit_schedule;
 
         let key = read_or_generate_private_key(
             &config.global_config.data_dir,
@@ -638,7 +664,8 @@ impl Client {
             genesis_validators_root,
             config.impostor.is_none().then_some(key),
             fork_schedule.clone(),
-            config.gas_limit,
+            config.gas_limit_override,
+            gas_limit_schedule.clone(),
             config.builder_boost_factor,
             config.prefer_builder_proposals,
             config.proposer_delays,
@@ -867,6 +894,19 @@ impl Client {
             )
             .start_update_service()
             .map_err(|e| format!("Unable to start payload attestation service: {e}"))?;
+
+            if let (Some(override_limit), Some(slot), Some(gloas_epoch)) = (
+                config.gas_limit_override,
+                slot_clock.now_or_genesis(),
+                spec.gloas_fork_epoch,
+            ) {
+                let first_relevant_epoch = slot.epoch(E::slots_per_epoch()).max(gloas_epoch);
+                warn_gas_limit_above_schedule(
+                    override_limit,
+                    gas_limit_schedule,
+                    first_relevant_epoch,
+                );
+            }
 
             ProposerPreferencesService::new(
                 duties_service.clone(),

@@ -71,14 +71,14 @@ use tree_hash::TreeHash;
 use types::{
     AbstractExecPayload, Address, AggregateAndProof, BeaconBlock, BeaconBlockRef, BlindedPayload,
     ChainSpec, Checkpoint, ContributionAndProof, Domain, Epoch, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadEnvelope, ForkName, FullPayload, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessage, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedBeaconBlock, SignedBlindedBeaconBlock, SignedContributionAndProof,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot,
-    SignedValidatorRegistrationData, SignedVoluntaryExit, SigningData, SingleAttestation, Slot,
-    SlotData, SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
-    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VoluntaryExit,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelope, ForkName, FullPayload, GasLimitSchedule, Graffiti, Hash256,
+    PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences, SelectionProof,
+    SignedAggregateAndProof, SignedBeaconBlock, SignedBlindedBeaconBlock,
+    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit, SigningData,
+    SingleAttestation, Slot, SlotData, SyncAggregatorSelectionData, SyncCommitteeContribution,
+    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    VoluntaryExit, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 use validator_metrics::IntCounterVec;
 use validator_store::{
@@ -182,6 +182,8 @@ impl DecidedBlockContext {
 
 const MAX_VALIDATORS_PER_OPERATOR: NonZeroUsize =
     NonZeroUsize::new(3000).expect("3000 is non-zero");
+
+const DEFAULT_GAS_LIMIT: u64 = 36_000_000;
 
 const RANDAO_REVEAL_LOG_NAME: &str = "RANDAO reveal";
 const BLOCK_LOG_NAME: &str = "block";
@@ -369,7 +371,8 @@ pub struct AnchorValidatorStore<
     voting_assignments_tx: watch::Sender<Option<Arc<VotingAssignments>>>,
     /// Watch channel for `AggregationAssignments` (cached at the aggregation deadline)
     aggregation_assignments_tx: watch::Sender<Option<Arc<AggregationAssignments<E>>>>,
-    gas_limit: u64,
+    gas_limit_override: Option<u64>,
+    gas_limit_schedule: GasLimitSchedule,
     // MEV configuration is applied at the operator level and applies to all validators this
     // operator controls
     builder_boost_factor: Option<u64>,
@@ -556,7 +559,8 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         genesis_validators_root: Hash256,
         private_key: Option<Rsa<Private>>,
         fork_schedule: Arc<ForkSchedule>,
-        gas_limit: u64,
+        gas_limit_override: Option<u64>,
+        gas_limit_schedule: GasLimitSchedule,
         builder_boost_factor: Option<u64>,
         prefer_builder_proposals: bool,
         proposer_delays: ProposerDelays,
@@ -582,7 +586,8 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             voting_context_tx: watch::channel(None).0,
             voting_assignments_tx: watch::channel(None).0,
             aggregation_assignments_tx: watch::channel(None).0,
-            gas_limit,
+            gas_limit_override,
+            gas_limit_schedule,
             builder_boost_factor,
             prefer_builder_proposals,
             proposer_delays,
@@ -592,6 +597,13 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             task_executor,
             aggregator_post_consensus: Mutex::new(HashSet::new()),
         })
+    }
+
+    fn proposer_preference_gas_limit(&self, epoch: Epoch) -> u64 {
+        self.gas_limit_override
+            .filter(|&limit| limit != 0)
+            .or_else(|| self.gas_limit_schedule.gas_limit_for_epoch(epoch))
+            .unwrap_or(DEFAULT_GAS_LIMIT)
     }
 
     fn get_validator_and_cluster(
@@ -4123,20 +4135,20 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
         Some(ProposalData {
             validator_index,
             fee_recipient,
-            gas_limit: self.gas_limit,
+            gas_limit: self.gas_limit_override.unwrap_or(DEFAULT_GAS_LIMIT),
             builder_proposals: true,
         })
     }
 
-    /// `target_gas_limit` is in the proposer preferences signing root, so every operator in a
-    /// cluster must sign the same value (SIP-94 §5). Anchor therefore always uses `--gas-limit`
-    /// and ignores the network's gas limit schedule, unlike Lighthouse when its limit is unset.
+    /// The proposal epoch keeps gas selection stable across lookahead and re-emission (SIP-94 §5).
     fn proposal_data_at_epoch(
         &self,
         pubkey: &PublicKeyBytes,
-        _epoch: Epoch,
+        epoch: Epoch,
     ) -> Option<ProposalData> {
-        self.proposal_data(pubkey)
+        let mut data = self.proposal_data(pubkey)?;
+        data.gas_limit = self.proposer_preference_gas_limit(epoch);
+        Some(data)
     }
 
     fn sign_attestations(

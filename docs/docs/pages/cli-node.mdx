@@ -12,6 +12,20 @@ anchor node [OPTIONS]
 
 <CliNodeOptions />
 
+### Custom network gas schedule
+
+To set the default target gas limit for Gloas proposer preferences on a custom network, add
+`ssv_gas_limit_schedule.yaml` to the `--testnet-dir` directory. Each entry applies from its epoch
+until the next entry. Use the same schedule across the committee.
+
+```yaml
+- EPOCH: 4
+  GAS_LIMIT: 120000000
+```
+
+Lighthouse may also log a gas limit advisory based on the Ethereum chain config. Anchor selects
+the signed target from the operator override and the SSV schedule.
+
 #### Examples
 
 ```bash
