@@ -1,7 +1,7 @@
 name: Pull Request
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -25,7 +25,7 @@ jobs:
     steps:
       - name: Check that the pull request is not targeting the stable branch
         run: |
-          if [[ "${{ github.base_ref }}" == "stable" && "${{ github.head_ref }}" != "unstable" ]]; then
+          if [[ "$GITHUB_BASE_REF" == "stable" && "$GITHUB_HEAD_REF" != "unstable" ]]; then
             echo "Pull requests to the stable branch can only come from the unstable branch."
             exit 1
           fi
@@ -35,6 +35,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+    env:
+      # Fork and Dependabot runs have a read-only token.
+      CAN_COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     steps:
       - name: Check title
         id: lint_pr_title
@@ -54,7 +57,7 @@ jobs:
             revert
         continue-on-error: true
       - name: Add PR Comment for Invalid Title
-        if: steps.lint_pr_title.outcome == 'failure'
+        if: steps.lint_pr_title.outcome == 'failure' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@v3
         with:
           header: pr-title-lint-error
@@ -88,7 +91,7 @@ jobs:
             For more information, follow the guidelines here: https://www.conventionalcommits.org/en/v1.0.0/
 
       - name: Remove Comment for Valid Title
-        if: steps.lint_pr_title.outcome == 'success'
+        if: steps.lint_pr_title.outcome == 'success' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@v3
         with:
           header: pr-title-lint-error
