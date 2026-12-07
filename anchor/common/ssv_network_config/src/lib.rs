@@ -37,6 +37,7 @@ struct ForkConfigYaml {
 type ForkScheduleFile = std::collections::HashMap<Fork, ForkConfigYaml>;
 
 const GAS_LIMIT_SCHEDULE_FILE: &str = "ssv_gas_limit_schedule.yaml";
+const ETH_NETWORK_FILE: &str = "ssv_eth_network.txt";
 
 macro_rules! include_str_for_net {
     ($network:ident, $file:literal) => {
@@ -153,7 +154,16 @@ impl SsvNetworkConfig {
                 .map_err(|e| e.to_string())
                 .and_then(validate_gas_limit_schedule)
                 .map_err(|e| format!("Invalid {gas_limit_schedule_path:?}: {e}"))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => GasLimitSchedule::default(),
+            // A directory on a built-in chain inherits that chain's bundled schedule, as
+            // `constant` does. A directory with its own chain config has no default.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if base_dir.join(ETH_NETWORK_FILE).exists() {
+                    validate_gas_limit_schedule(eth2_network.config.gas_limit_schedule.clone())
+                        .map_err(|e| format!("Invalid built-in gas limit schedule: {e}"))?
+                } else {
+                    GasLimitSchedule::default()
+                }
+            }
             Err(e) => return Err(format!("Unable to read {gas_limit_schedule_path:?}: {e}")),
         };
 
@@ -200,7 +210,7 @@ impl SsvNetworkConfig {
     /// to use (e.g., "mainnet", "holesky"). Otherwise, loads the eth2 config from
     /// individual files in the directory.
     fn load_eth2_network_config(base_dir: &Path) -> Result<Eth2NetworkConfig, String> {
-        let ssv_eth_network_path = base_dir.join("ssv_eth_network.txt");
+        let ssv_eth_network_path = base_dir.join(ETH_NETWORK_FILE);
         if ssv_eth_network_path.exists() {
             let eth_network_name: String = read(&ssv_eth_network_path)?;
             Eth2NetworkConfig::constant(&eth_network_name)?.ok_or_else(|| {
@@ -602,17 +612,23 @@ boole:
     }
 
     #[test]
-    fn test_load_gas_limit_schedule_uses_only_the_custom_file() {
+    fn test_load_gas_limit_schedule_inherits_builtin_chain_unless_file_present() {
         let dir = create_test_config_dir(None);
         std::fs::write(dir.path().join("ssv_eth_network.txt"), HOODI).unwrap();
+        let config = SsvNetworkConfig::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            config.gas_limit_schedule.as_vec().as_slice(),
+            &[types::GasLimitScheduleEntry {
+                epoch: Epoch::new(143_616),
+                gas_limit: 200_000_000,
+            }]
+        );
+
+        // An empty list opts out of the inherited schedule.
         let file = dir.path().join("ssv_gas_limit_schedule.yaml");
-        for schedule in [None, Some("[]")] {
-            if let Some(schedule) = schedule {
-                std::fs::write(&file, schedule).unwrap();
-            }
-            let config = SsvNetworkConfig::load(dir.path().to_path_buf()).unwrap();
-            assert!(config.gas_limit_schedule.is_empty());
-        }
+        std::fs::write(&file, "[]").unwrap();
+        let config = SsvNetworkConfig::load(dir.path().to_path_buf()).unwrap();
+        assert!(config.gas_limit_schedule.is_empty());
 
         std::fs::write(
             &file,
@@ -634,6 +650,23 @@ boole:
                 want
             );
         }
+    }
+
+    #[test]
+    fn test_load_gas_limit_schedule_ignores_own_chain_config_schedule() {
+        let dir = create_test_config_dir(None);
+        std::fs::remove_file(dir.path().join("ssv_eth_network.txt")).unwrap();
+        // Hoodi's chain config carries a schedule, so an empty result means it was not inherited.
+        Eth2NetworkConfig::constant(HOODI)
+            .unwrap()
+            .unwrap()
+            .force_write_to_file(dir.path().to_path_buf())
+            .unwrap();
+
+        let config = SsvNetworkConfig::load(dir.path().to_path_buf()).unwrap();
+
+        assert!(!config.eth2_network.config.gas_limit_schedule.is_empty());
+        assert!(config.gas_limit_schedule.is_empty());
     }
 
     #[test]
