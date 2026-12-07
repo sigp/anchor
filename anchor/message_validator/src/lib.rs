@@ -1326,8 +1326,8 @@ fn duty_limit(
                     validation_context.epochs_per_sync_committee_period,
                 )?;
 
-                // Count incoming membership for the whole final epoch so earlier duties can
-                // still be counted after the last slot's sync duty.
+                // The incoming committee is on duty in the period's last slot. The limit caps
+                // the whole epoch, so count incoming membership for all of it, as go-ssv does.
                 let next_period = sync_committee_period(
                     epoch.saturating_add(1_u64),
                     validation_context.epochs_per_sync_committee_period,

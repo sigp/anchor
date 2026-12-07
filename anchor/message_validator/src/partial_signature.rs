@@ -5845,6 +5845,7 @@ mod tests {
 
         // Receive all three after rollover. The third arrival is a first-seen slot below the
         // signer's highest slot, and the only local validator has only incoming membership.
+        // An honest validator has at most two duty slots here, so the third only pins the limit.
         for slot in [last_slot - 2, last_slot, last_slot - 1] {
             let signed = create_signed_partial_sig_message_at(
                 role,
