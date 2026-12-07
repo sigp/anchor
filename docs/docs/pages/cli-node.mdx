@@ -35,6 +35,9 @@ anchor node \
 
 ### Custom network gas schedule
 
+Named networks use the schedule bundled with Anchor's pinned Lighthouse release. Custom networks
+use their own SSV schedule, including when `ssv_eth_network.txt` selects a named Ethereum network.
+
 To set the default target gas limit for Gloas proposer preferences on a custom network, add
 `ssv_gas_limit_schedule.yaml` to the `--testnet-dir` directory. Each entry applies from its epoch
 until the next entry. Use the same schedule across the committee.

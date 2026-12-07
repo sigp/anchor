@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -57,7 +57,6 @@ macro_rules! get_hardcoded {
             include_str_for_net!($network, "ssv_contract_block.txt"),
             include_str_for_net!($network, "ssv_domain_type.txt"),
             include_str_for_net!($network, "ssv_fork_schedule.yaml"),
-            include_str_for_net!($network, "ssv_gas_limit_schedule.yaml"),
         )
     };
 }
@@ -77,14 +76,13 @@ pub struct SsvNetworkConfig {
 
 impl SsvNetworkConfig {
     pub fn constant(name: &str) -> Result<Option<Self>, String> {
-        let (enr_yaml, address, block, domain_type, fork_schedule_yaml, gas_limit_schedule_yaml) =
-            match name {
-                "mainnet" => get_hardcoded!(mainnet),
-                "holesky" => get_hardcoded!(holesky),
-                "hoodi" => get_hardcoded!(hoodi),
-                "sepolia" => get_hardcoded!(sepolia),
-                _ => return Ok(None),
-            };
+        let (enr_yaml, address, block, domain_type, fork_schedule_yaml) = match name {
+            "mainnet" => get_hardcoded!(mainnet),
+            "holesky" => get_hardcoded!(holesky),
+            "hoodi" => get_hardcoded!(hoodi),
+            "sepolia" => get_hardcoded!(sepolia),
+            _ => return Ok(None),
+        };
         let Some(eth2_network) = Eth2NetworkConfig::constant(name)? else {
             return Ok(None);
         };
@@ -94,8 +92,9 @@ impl SsvNetworkConfig {
         let fork_schedule_file: ForkScheduleFile = serde_yaml::from_str(fork_schedule_yaml)
             .map_err(|e| format!("Unable to parse built-in fork schedule: {e}"))?;
         let fork_schedule = Self::parse_fork_schedule(fork_schedule_file, ssv_domain_type, name)?;
-        let gas_limit_schedule = parse_gas_limit_schedule(gas_limit_schedule_yaml.as_bytes())
-            .map_err(|e| format!("Invalid built-in gas limit schedule for {name}: {e}"))?;
+        let gas_limit_schedule =
+            validate_gas_limit_schedule(eth2_network.config.gas_limit_schedule.clone())
+                .map_err(|e| format!("Invalid built-in gas limit schedule for {name}: {e}"))?;
         Ok(Some(Self {
             eth2_network,
             ssv_boot_nodes: Some(
@@ -150,7 +149,9 @@ impl SsvNetworkConfig {
         let eth2_network = Self::load_eth2_network_config(&base_dir)?;
         let gas_limit_schedule_path = base_dir.join(GAS_LIMIT_SCHEDULE_FILE);
         let gas_limit_schedule = match File::open(&gas_limit_schedule_path) {
-            Ok(file) => parse_gas_limit_schedule(file)
+            Ok(file) => serde_yaml::from_reader(file)
+                .map_err(|e| e.to_string())
+                .and_then(validate_gas_limit_schedule)
                 .map_err(|e| format!("Invalid {gas_limit_schedule_path:?}: {e}"))?,
             Err(e) if e.kind() == ErrorKind::NotFound => GasLimitSchedule::default(),
             Err(e) => return Err(format!("Unable to read {gas_limit_schedule_path:?}: {e}")),
@@ -211,8 +212,7 @@ impl SsvNetworkConfig {
     }
 }
 
-fn parse_gas_limit_schedule(reader: impl Read) -> Result<GasLimitSchedule, String> {
-    let schedule: GasLimitSchedule = serde_yaml::from_reader(reader).map_err(|e| e.to_string())?;
+fn validate_gas_limit_schedule(schedule: GasLimitSchedule) -> Result<GasLimitSchedule, String> {
     let entries = schedule.as_vec();
     if let Some(entry) = entries.iter().find(|entry| entry.gas_limit == 0) {
         return Err(format!("zero gas limit at epoch {}", entry.epoch));
@@ -570,11 +570,20 @@ boole:
     }
 
     #[test]
-    fn test_builtin_gas_limit_schedules_activate_at_gloas() {
+    fn test_builtin_gas_limit_schedules_match_ssv() {
+        // SSV networkconfig at ssvlabs/ssv#3235 (d10528cc).
         for (network, activation) in [(HOODI, Epoch::new(143_616)), (SEPOLIA, Epoch::new(353_024))]
         {
             let config = SsvNetworkConfig::constant(network).unwrap().unwrap();
             let schedule = config.gas_limit_schedule;
+            assert_eq!(
+                schedule.as_vec().as_slice(),
+                &[types::GasLimitScheduleEntry {
+                    epoch: activation,
+                    gas_limit: 200_000_000,
+                }],
+                "{network}"
+            );
             assert_eq!(
                 schedule.gas_limit_for_epoch(activation - 1),
                 None,
@@ -586,8 +595,10 @@ boole:
                 "{network}"
             );
         }
-        let config = SsvNetworkConfig::constant(MAINNET).unwrap().unwrap();
-        assert!(config.gas_limit_schedule.is_empty());
+        for network in [MAINNET, HOLESKY] {
+            let config = SsvNetworkConfig::constant(network).unwrap().unwrap();
+            assert!(config.gas_limit_schedule.is_empty(), "{network}");
+        }
     }
 
     #[test]
