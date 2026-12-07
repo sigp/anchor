@@ -606,6 +606,27 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             .unwrap_or(DEFAULT_GAS_LIMIT)
     }
 
+    /// Report the effective preference target for the first relevant proposal epoch at startup.
+    pub fn log_proposer_preference_gas_limit(&self, proposal_epoch: Epoch) {
+        let scheduled_gas_limit = self.gas_limit_schedule.gas_limit_for_epoch(proposal_epoch);
+        let source = if self.gas_limit_override.is_some_and(|limit| limit != 0) {
+            "operator_override"
+        } else if scheduled_gas_limit.is_some() {
+            "ssv_schedule"
+        } else {
+            "fallback"
+        };
+        info!(
+            %proposal_epoch,
+            target_gas_limit = self.proposer_preference_gas_limit(proposal_epoch),
+            source,
+            configured_gas_limit = self.gas_limit_override,
+            scheduled_gas_limit,
+            schedule_entries = self.gas_limit_schedule.as_vec().len(),
+            "Proposer preference gas limit"
+        );
+    }
+
     fn get_validator_and_cluster(
         &self,
         validator_pubkey: PublicKeyBytes,

@@ -895,17 +895,18 @@ impl Client {
             .start_update_service()
             .map_err(|e| format!("Unable to start payload attestation service: {e}"))?;
 
-            if let (Some(override_limit), Some(slot), Some(gloas_epoch)) = (
-                config.gas_limit_override,
-                slot_clock.now_or_genesis(),
-                spec.gloas_fork_epoch,
-            ) {
+            if let (Some(slot), Some(gloas_epoch)) =
+                (slot_clock.now_or_genesis(), spec.gloas_fork_epoch)
+            {
                 let first_relevant_epoch = slot.epoch(E::slots_per_epoch()).max(gloas_epoch);
-                warn_gas_limit_above_schedule(
-                    override_limit,
-                    gas_limit_schedule,
-                    first_relevant_epoch,
-                );
+                validator_store.log_proposer_preference_gas_limit(first_relevant_epoch);
+                if let Some(override_limit) = config.gas_limit_override {
+                    warn_gas_limit_above_schedule(
+                        override_limit,
+                        gas_limit_schedule,
+                        first_relevant_epoch,
+                    );
+                }
             }
 
             ProposerPreferencesService::new(
