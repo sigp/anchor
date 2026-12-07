@@ -1059,7 +1059,17 @@ pub(crate) fn validate_beacon_duty(
             sync_committee_period(epoch, validation_context.epochs_per_sync_committee_period)?;
         let validator_index = single_validator_index(validation_context)?;
 
-        if !duty_provider.is_validator_in_sync_committee(period, validator_index) {
+        // The incoming committee is on duty in the last slot, and older peers may still use
+        // the outgoing committee for that slot.
+        let next_slot = slot.saturating_add(1_u64);
+        let duty_period = sync_committee_period(
+            next_slot.epoch(validation_context.slots_per_epoch),
+            validation_context.epochs_per_sync_committee_period,
+        )?;
+        let is_member = duty_provider.is_validator_in_sync_committee(period, validator_index)
+            || (duty_period != period
+                && duty_provider.is_validator_in_sync_committee(duty_period, validator_index));
+        if !is_member {
             return Err(ValidationFailure::NoDuty);
         }
     }
@@ -1316,9 +1326,17 @@ fn duty_limit(
                     validation_context.epochs_per_sync_committee_period,
                 )?;
 
-                // Check if at least one validator is in the sync committee
+                // Count incoming membership for the whole final epoch so earlier duties can
+                // still be counted after the last slot's sync duty.
+                let next_period = sync_committee_period(
+                    epoch.saturating_add(1_u64),
+                    validation_context.epochs_per_sync_committee_period,
+                )?;
                 for &index in validator_indices {
-                    if duty_provider.is_validator_in_sync_committee(period, index) {
+                    if duty_provider.is_validator_in_sync_committee(period, index)
+                        || (next_period != period
+                            && duty_provider.is_validator_in_sync_committee(next_period, index))
+                    {
                         return Ok(Some(slots_per_epoch_val));
                     }
                 }
@@ -2022,6 +2040,8 @@ mod tests {
 
     pub struct MockDutiesProvider {
         pub(crate) voluntary_exit_duty_count: u64,
+        /// Known positive (period, validator) assignments. Defaults to all assignments.
+        pub(crate) sync_committee_memberships: Option<Vec<(u64, ValidatorIndex)>>,
         /// Value returned by `is_epoch_known_for_proposers`. Defaults to `true`
         /// so existing tests keep the historical "epoch always known" behavior.
         pub(crate) epoch_known_for_proposers: bool,
@@ -2052,6 +2072,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 voluntary_exit_duty_count: 0,
+                sync_committee_memberships: None,
                 epoch_known_for_proposers: true,
                 validator_is_proposer: true,
                 proposer_assignment: DutyAssignment::Assigned,
@@ -2080,10 +2101,14 @@ mod tests {
 
         fn is_validator_in_sync_committee(
             &self,
-            _committee_period: u64,
-            _validator_index: ValidatorIndex,
+            committee_period: u64,
+            validator_index: ValidatorIndex,
         ) -> bool {
-            true
+            self.sync_committee_memberships
+                .as_ref()
+                .is_none_or(|memberships| {
+                    memberships.contains(&(committee_period, validator_index))
+                })
         }
 
         fn is_epoch_known_for_proposers(&self, _epoch: Epoch) -> bool {

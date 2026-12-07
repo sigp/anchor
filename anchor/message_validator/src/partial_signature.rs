@@ -5671,6 +5671,208 @@ mod tests {
         accept(&mut duty_state, Slot::new(62));
     }
 
+    // The first mainnet-sized sync committee period ends at slot 8191.
+    const EPOCHS_PER_SYNC_PERIOD: u64 = 256;
+    const FIRST_NEW_PERIOD_SLOT: u64 = EPOCHS_PER_SYNC_PERIOD * SLOTS_PER_EPOCH_TEST;
+    const LAST_OLD_PERIOD_SLOT: u64 = FIRST_NEW_PERIOD_SLOT - 1;
+    const FINAL_PERIOD_EPOCH_START: u64 = FIRST_NEW_PERIOD_SLOT - SLOTS_PER_EPOCH_TEST;
+    const OUTGOING_PERIOD: u64 = 0;
+    const INCOMING_PERIOD: u64 = 1;
+
+    fn sync_rollover_duties(periods: &[u64], validator: ValidatorIndex) -> Arc<MockDutiesProvider> {
+        Arc::new(MockDutiesProvider {
+            sync_committee_memberships: Some(
+                periods.iter().map(|&period| (period, validator)).collect(),
+            ),
+            ..Default::default()
+        })
+    }
+
+    fn sync_rollover_context<'a>(
+        signed: &'a SignedSSVMessage,
+        committee: &'a crate::CommitteeInfo,
+        role: Role,
+        keys: &'a HashMap<OperatorId, Rsa<Public>>,
+        received_slot: u64,
+    ) -> ValidationContext<'a, ManualSlotClock> {
+        let fork = if role == Role::AggregatorCommittee {
+            Fork::Boole
+        } else {
+            Fork::Alan
+        };
+        let mut context = create_test_validation_context(
+            signed,
+            committee,
+            role,
+            keys,
+            generate_fork_schedule(fork),
+        );
+        context.slots_per_epoch = SLOTS_PER_EPOCH_TEST;
+        context.epochs_per_sync_committee_period = EPOCHS_PER_SYNC_PERIOD;
+        let slot_clock =
+            ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12));
+        slot_clock.set_slot(received_slot);
+        context.received_at = UNIX_EPOCH + slot_clock.now_duration().expect("test clock is set");
+        context.slot_clock = slot_clock;
+        context
+    }
+
+    #[test]
+    fn test_sync_rollover_contribution_accepts_either_committee_only_at_boundary() {
+        let (mut committee, private_key, keys) = four_node_committee_and_keypair();
+        let validator = ValidatorIndex(0);
+        committee.validator_indices = vec![validator];
+        let role = Role::SyncCommittee;
+
+        // The slot before rollover requires the outgoing committee. The first slot after
+        // rollover requires the incoming committee. The final old slot accepts either, even
+        // if the packet arrives after rollover with only the incoming period cached.
+        let cases: &[(&[u64], [bool; 3])] = &[
+            (&[OUTGOING_PERIOD], [true, true, false]),
+            (&[INCOMING_PERIOD], [false, true, true]),
+            (&[OUTGOING_PERIOD, INCOMING_PERIOD], [true, true, true]),
+            (&[], [false, false, false]),
+        ];
+        let last_slot = LAST_OLD_PERIOD_SLOT;
+        let next_slot = FIRST_NEW_PERIOD_SLOT;
+        for &(periods, [before, last, after]) in cases {
+            let duties = sync_rollover_duties(periods, validator);
+            for (slot, received_slot, expected_acceptance) in [
+                (last_slot - 1, last_slot - 1, before),
+                (last_slot - 1, next_slot, before),
+                (last_slot, last_slot, last),
+                (last_slot, next_slot, last),
+                (next_slot, next_slot, after),
+            ] {
+                let signed = create_signed_partial_sig_message_at(
+                    role,
+                    PartialSignatureKind::ContributionProofs,
+                    FIRST_SIGNER,
+                    &private_key,
+                    Slot::new(slot),
+                );
+                let context =
+                    sync_rollover_context(&signed, &committee, role, &keys, received_slot);
+                let mut state = DutyState::new(crate::stored_slot_count(
+                    role,
+                    context.slots_per_epoch,
+                    &context.spec,
+                ));
+
+                let result =
+                    validate_partial_signature_message(context, &mut state, duties.clone());
+
+                let matched_expectation = if expected_acceptance {
+                    result.is_ok()
+                } else {
+                    matches!(result, Err(ValidationFailure::NoDuty))
+                };
+                assert!(
+                    matched_expectation,
+                    "periods {periods:?}, message slot {slot}, receipt slot {received_slot}: \
+                     expected acceptance = {expected_acceptance}, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_sync_rollover_committee_duty_limit_considers_both_periods_in_final_epoch() {
+        let (committee, private_key, keys) = four_node_committee_and_keypair();
+        // Only the second of the two local validators is assigned. One assignment raises the
+        // normal 2*V limit of four to the full epoch for either role.
+        let sync_cap = SLOTS_PER_EPOCH_TEST;
+        let regular_cap = 2 * committee.validator_indices.len() as u64;
+        let cases: &[(&[u64], [u64; 3])] = &[
+            (&[OUTGOING_PERIOD], [sync_cap, sync_cap, regular_cap]),
+            (&[INCOMING_PERIOD], [regular_cap, sync_cap, sync_cap]),
+            (
+                &[OUTGOING_PERIOD, INCOMING_PERIOD],
+                [sync_cap, sync_cap, sync_cap],
+            ),
+            (&[], [regular_cap, regular_cap, regular_cap]),
+        ];
+
+        for role in [Role::Committee, Role::AggregatorCommittee] {
+            let signed = create_signed_partial_sig_message_at(
+                role,
+                PartialSignatureKind::PostConsensus,
+                FIRST_SIGNER,
+                &private_key,
+                Slot::new(LAST_OLD_PERIOD_SLOT),
+            );
+            let context =
+                sync_rollover_context(&signed, &committee, role, &keys, FIRST_NEW_PERIOD_SLOT);
+
+            for &(periods, [before, final_epoch, after]) in cases {
+                let duties = sync_rollover_duties(periods, ValidatorIndex(123));
+                let slot_cases = [(FINAL_PERIOD_EPOCH_START - 1, before)]
+                    .into_iter()
+                    .chain(
+                        (FINAL_PERIOD_EPOCH_START..FIRST_NEW_PERIOD_SLOT)
+                            .map(|slot| (slot, final_epoch)),
+                    )
+                    .chain([(FIRST_NEW_PERIOD_SLOT, after)]);
+                for (slot, expected) in slot_cases {
+                    let limit = crate::duty_limit(
+                        &context,
+                        Slot::new(slot),
+                        &committee.validator_indices,
+                        duties.clone(),
+                    )
+                    .expect("compute the committee duty limit");
+
+                    assert_eq!(
+                        limit,
+                        Some(expected),
+                        "role {role:?}, periods {periods:?}, message slot {slot}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sync_rollover_committee_counts_out_of_order_first_seen_slots() {
+        let (mut committee, private_key, keys) = four_node_committee_and_keypair();
+        let validator = ValidatorIndex(0);
+        committee.validator_indices = vec![validator];
+        let duties = sync_rollover_duties(&[INCOMING_PERIOD], validator);
+        let role = Role::Committee;
+        let last_slot = LAST_OLD_PERIOD_SLOT;
+        let spec = spec_with_gloas(None);
+        let mut state = DutyState::new(crate::stored_slot_count(role, SLOTS_PER_EPOCH_TEST, &spec));
+
+        // Receive all three after rollover. The third arrival is a first-seen slot below the
+        // signer's highest slot, and the only local validator has only incoming membership.
+        for slot in [last_slot - 2, last_slot, last_slot - 1] {
+            let signed = create_signed_partial_sig_message_at(
+                role,
+                PartialSignatureKind::PostConsensus,
+                FIRST_SIGNER,
+                &private_key,
+                Slot::new(slot),
+            );
+            let context =
+                sync_rollover_context(&signed, &committee, role, &keys, FIRST_NEW_PERIOD_SLOT);
+
+            let result = validate_partial_signature_message(context, &mut state, duties.clone());
+
+            assert!(
+                result.is_ok(),
+                "expected first message at slot {slot} to pass, got {result:?}"
+            );
+        }
+
+        let epoch = Slot::new(last_slot).epoch(SLOTS_PER_EPOCH_TEST);
+        assert_eq!(
+            state
+                .get_or_create_operator(&FIRST_SIGNER)
+                .get_duty_count(epoch, SLOTS_PER_EPOCH_TEST),
+            3
+        );
+    }
+
     #[test]
     fn test_voluntary_exit_beyond_ttl_rejected() {
         // Setup
