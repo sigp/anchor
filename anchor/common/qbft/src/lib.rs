@@ -247,7 +247,7 @@ where
     fn uses_local_cutoff(&self) -> bool {
         matches!(
             self.identifier.role(),
-            Some(Role::Committee | Role::Aggregator)
+            Some(Role::Committee | Role::Aggregator | Role::AggregatorCommittee)
         )
     }
 

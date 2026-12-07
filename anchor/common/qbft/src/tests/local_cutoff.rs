@@ -14,6 +14,8 @@ impl MessageSender for Outbox {
 
 type Instance = Qbft<DefaultLeaderFunction, TestData, Outbox>;
 
+const CUTOFF_ROLES: [Role; 3] = [Role::Committee, Role::Aggregator, Role::AggregatorCommittee];
+
 fn instance(role: Role, round: u64) -> Instance {
     let executor = if role.is_committee_role() {
         DutyExecutor::Committee(Default::default())
@@ -66,7 +68,7 @@ fn timeout_stops_after_the_roles_last_working_round() {
         (Role::Aggregator, 11),
         (Role::Proposer, 2),
         (Role::SyncCommittee, 6),
-        (Role::AggregatorCommittee, 12),
+        (Role::AggregatorCommittee, 11),
     ] {
         let mut local = instance(role, last_round - 1);
         local.end_round();
@@ -84,7 +86,7 @@ fn timeout_stops_after_the_roles_last_working_round() {
             "{role:?}"
         );
         assert!(local.message_sender.0.is_empty(), "{role:?}");
-        if matches!(role, Role::Committee | Role::Aggregator) {
+        if CUTOFF_ROLES.contains(&role) {
             assert_eq!(local.get_round(), 12.into());
         }
     }
@@ -92,7 +94,7 @@ fn timeout_stops_after_the_roles_last_working_round() {
 
 #[test]
 fn partial_quorum_at_cutoff_stops_before_sending_round_change() {
-    for role in [Role::Committee, Role::Aggregator] {
+    for role in CUTOFF_ROLES {
         let mut local = instance(role, 11);
         let peer = instance(role, 12);
 
@@ -108,7 +110,7 @@ fn partial_quorum_at_cutoff_stops_before_sending_round_change() {
 
 #[test]
 fn mixed_quorum_advances_to_11_then_full_quorum_stops_before_proposing() {
-    for role in [Role::Committee, Role::Aggregator] {
+    for role in CUTOFF_ROLES {
         let mut local = instance(role, 10);
         let lower = instance(role, 11);
         let higher = instance(role, 12);
@@ -129,7 +131,7 @@ fn mixed_quorum_advances_to_11_then_full_quorum_stops_before_proposing() {
 
 #[test]
 fn future_proposal_requires_justification_before_cutoff_and_emits_no_prepare() {
-    for role in [Role::Committee, Role::Aggregator] {
+    for role in CUTOFF_ROLES {
         let mut local = instance(role, 11);
         let peer = instance(role, 12);
         let proposal = |signers: &[u64]| {
