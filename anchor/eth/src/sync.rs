@@ -28,9 +28,10 @@ use tracing::{debug, error, info, instrument, trace, warn};
 use crate::{
     error::ExecutionError,
     event_processor::{EventProcessor, Mode},
+    fee_recipient_sync::FeeRecipientSyncer,
     generated::SSVContract,
     index_sync, metrics,
-    util::http_with_timeout_and_fallback,
+    util::{fee_history_http_providers, http_with_timeout_and_fallback},
     voluntary_exit_processor::ExitTx,
 };
 
@@ -66,7 +67,7 @@ const KEYSPLIT_EVENTS: &[&str] = &[
 ];
 
 /// Batch size for log fetching
-const BATCH_SIZE: u64 = 10000;
+pub(super) const BATCH_SIZE: u64 = 10000;
 
 /// Log after this many batches have been processed
 const LOG_AFTER_BATCHES: u64 = 50;
@@ -79,7 +80,7 @@ const INITIAL_BACKOFF_MS: u64 = 100; // Start with 100ms delay
 const MAX_BACKOFF_MS: u64 = 30_000; // Don't wait longer than 30 seconds
 
 // Block follow distance
-const FOLLOW_DISTANCE: u64 = 8;
+pub(super) const FOLLOW_DISTANCE: u64 = 8;
 
 // Maximum time to wait for the next block on the live `subscribe_blocks` stream
 // before assuming the WebSocket has gone stale and forcing a full reconnect.
@@ -240,6 +241,20 @@ impl SsvEventSyncer {
     // Get access to the current status of the sync
     pub fn is_synced(&self) -> watch::Receiver<bool> {
         self.is_synced.subscribe()
+    }
+
+    /// Index fees independently of the shared registry sync and its readiness flag.
+    pub fn sync_fee_recipients(
+        &self,
+        http_urls: &[SensitiveUrl],
+    ) -> impl Future<Output = ()> + Send + 'static {
+        FeeRecipientSyncer {
+            providers: fee_history_http_providers(http_urls),
+            db: self.event_processor.db.clone(),
+            contract: self.network.ssv_contract,
+            deployment_block: self.network.ssv_contract_block,
+        }
+        .run()
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -432,9 +447,14 @@ impl SsvEventSyncer {
                 .step_by(BATCH_SIZE as usize)
                 .map(|start| async move {
                     let (start, end) = (start, min(start + BATCH_SIZE - 1, end_block));
-                    let logs = self
-                        .fetch_logs(start, end, contract_address, events)
-                        .await?;
+                    let logs = Self::fetch_logs(
+                        self.rpc_client.clone(),
+                        start,
+                        end,
+                        contract_address,
+                        events,
+                    )
+                    .await?;
                     Result::<Batch, ExecutionError>::Ok(Batch {
                         logs,
                         end_block: end,
@@ -550,16 +570,15 @@ impl SsvEventSyncer {
     // RPC providers cap the size of a `getLogs` response, so a range that is too busy is rejected
     // rather than returned. When that happens the range is split in half and each half is fetched
     // separately, repeating down to a single block before giving up.
-    #[instrument(skip(self, deployment_address, events), level = "debug")]
-    fn fetch_logs(
-        &self,
+    #[instrument(skip(rpc_client, deployment_address, events), level = "debug")]
+    pub(super) fn fetch_logs(
+        rpc_client: RootProvider,
         from_block: u64,
         to_block: u64,
         deployment_address: Address,
         events: &[&str],
     ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send {
         // Setup filter and rpc client
-        let rpc_client = self.rpc_client.clone();
         let filter = Filter::new().address(deployment_address).events(events);
 
         async move {
@@ -722,14 +741,14 @@ impl SsvEventSyncer {
                     block_header.number as i64,
                 );
 
-                let mut logs = self
-                    .fetch_logs(
-                        last_processed_block + 1,
-                        relevant_block,
-                        contract_address,
-                        SSV_EVENTS,
-                    )
-                    .await?;
+                let mut logs = Self::fetch_logs(
+                    self.rpc_client.clone(),
+                    last_processed_block + 1,
+                    relevant_block,
+                    contract_address,
+                    SSV_EVENTS,
+                )
+                .await?;
 
                 self.set_block_timestamps(&mut logs).await?;
 

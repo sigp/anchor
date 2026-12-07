@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -20,6 +21,7 @@ use types::{Address, Graffiti};
 
 pub use crate::{
     error::DatabaseError,
+    fee_recipient_history::{FeeRecipientChange, FeeRecipientCheckpoint},
     multi_index::{MultiIndexMap, *},
     slashing::SlashingProtection,
     state::NetworkState,
@@ -27,6 +29,7 @@ pub use crate::{
 
 mod cluster_operations;
 mod error;
+mod fee_recipient_history;
 mod keysplit_operations;
 mod multi_index;
 mod operator_operations;
@@ -149,6 +152,8 @@ pub struct NetworkDatabase {
     state: watch::Sender<NetworkState>,
     /// Connection to the database
     conn_pool: Pool,
+    // A persisted cursor must be verified against the EL after each restart.
+    fee_recipient_checkpoint_verified: AtomicBool,
 }
 
 impl NetworkDatabase {
@@ -165,6 +170,7 @@ impl NetworkDatabase {
             operator,
             state,
             conn_pool,
+            fee_recipient_checkpoint_verified: AtomicBool::new(false),
         })
     }
 
@@ -179,6 +185,7 @@ impl NetworkDatabase {
             operator,
             state,
             conn_pool,
+            fee_recipient_checkpoint_verified: AtomicBool::new(false),
         })
     }
 
@@ -195,6 +202,7 @@ impl NetworkDatabase {
             operator,
             state,
             conn_pool,
+            fee_recipient_checkpoint_verified: AtomicBool::new(false),
         })
     }
 

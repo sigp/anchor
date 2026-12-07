@@ -209,11 +209,26 @@ pub fn compute_cluster_id(owner: Address, operator_ids: &[u64]) -> ClusterId {
 
 // Create a http provider with fallbacks
 pub fn http_with_timeout_and_fallback(http_urls: &[SensitiveUrl]) -> RootProvider {
+    execution_http_provider(http_urls, None)
+}
+
+/// One provider per endpoint keeps each fee history scan on a coherent execution view.
+pub(crate) fn fee_history_http_providers(http_urls: &[SensitiveUrl]) -> Vec<RootProvider> {
+    let request_timeout = Duration::from_secs(crate::sync::CONNECT_TIMEOUT);
+    http_urls
+        .iter()
+        .map(|url| execution_http_provider(std::slice::from_ref(url), Some(request_timeout)))
+        .collect()
+}
+
+fn execution_http_provider(http_urls: &[SensitiveUrl], timeout: Option<Duration>) -> RootProvider {
     // Base client with connect timeout
-    let base = Client::builder()
-        .connect_timeout(Duration::from_secs(crate::sync::CONNECT_TIMEOUT))
-        .build()
-        .expect("Valid client");
+    let mut client =
+        Client::builder().connect_timeout(Duration::from_secs(crate::sync::CONNECT_TIMEOUT));
+    if let Some(timeout) = timeout {
+        client = client.timeout(timeout);
+    }
+    let base = client.build().expect("Valid client");
 
     let http_transports: Vec<_> = http_urls
         .iter()
