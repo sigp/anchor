@@ -594,6 +594,20 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         })
     }
 
+    fn proposer_preference_fee_recipient(&self, owner: Address, epoch: Epoch) -> Option<Address> {
+        let cutoff_slot = epoch
+            .saturating_sub(self.spec.min_seed_lookahead)
+            .start_slot(E::slots_per_epoch());
+        let cutoff = self.slot_clock.start_of(cutoff_slot)?.as_secs();
+        match self.database.fee_recipient_at(owner, cutoff) {
+            Ok(fee_recipient) => fee_recipient,
+            Err(error) => {
+                warn!(%owner, cutoff, %error, "Could not read proposer preference fee recipient");
+                None
+            }
+        }
+    }
+
     fn get_validator_and_cluster(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -3090,6 +3104,8 @@ pub enum SyncSelectionProofAssignmentError {
 #[derive(Debug, Clone)]
 pub enum SpecificError {
     Unsupported,
+    /// The canonical fee snapshot is unavailable or changed since the preference was prepared.
+    ProposerPreferenceFeeUnavailable,
     SignatureCollectionFailed(CollectionError),
     /// Collection timed out before or during the slot from which peers are expected to have
     /// emitted (SIP-94 §5), allowing shares time to arrive. The caller can retry without treating
@@ -4128,15 +4144,29 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
         })
     }
 
-    /// `target_gas_limit` is in the proposer preferences signing root, so every operator in a
-    /// cluster must sign the same value (SIP-94 §5). Anchor therefore always uses `--gas-limit`
-    /// and ignores the network's gas limit schedule, unlike Lighthouse when its limit is unset.
+    /// Used only by the Lighthouse proposer-preferences service. Missing coverage defers this
+    /// preference to a later poll without changing proposer preparation or request auth.
     fn proposal_data_at_epoch(
         &self,
         pubkey: &PublicKeyBytes,
-        _epoch: Epoch,
+        epoch: Epoch,
     ) -> Option<ProposalData> {
-        self.proposal_data(pubkey)
+        if !self.spec.fork_name_at_epoch(epoch).gloas_enabled() {
+            return self.proposal_data(pubkey);
+        }
+        let (owner, validator_index) = {
+            let state = self.database.state();
+            let validator = state.metadata().get_by(pubkey)?;
+            let cluster = state.clusters().get_by(&validator.cluster_id)?;
+            (cluster.owner, validator.index.map(|idx| *idx as u64))
+        };
+        let fee_recipient = self.proposer_preference_fee_recipient(owner, epoch)?;
+        Some(ProposalData {
+            validator_index,
+            fee_recipient: Some(fee_recipient),
+            gas_limit: self.gas_limit,
+            builder_proposals: true,
+        })
     }
 
     fn sign_attestations(
@@ -4411,7 +4441,11 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
         // and each failure would pollute the divergence metric. Same outcome as a timeout for
         // the caller, minus the wait, the broadcast, and the reporter.
         let current_slot = self.slot_clock.now().ok_or(SpecificError::SlotClock)?;
-        if preferences.proposal_slot < current_slot {
+        let epoch = preferences.proposal_slot.epoch(E::slots_per_epoch());
+        let gloas = self.spec.fork_name_at_epoch(epoch).gloas_enabled();
+        if preferences.proposal_slot < current_slot
+            || (gloas && preferences.proposal_slot == current_slot)
+        {
             debug!(
                 validator_index = preferences.validator_index,
                 proposal_slot = %preferences.proposal_slot,
@@ -4422,7 +4456,20 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
             ));
         }
 
-        let epoch = preferences.proposal_slot.epoch(E::slots_per_epoch());
+        // The proposal data can become stale both before signing and while awaiting quorum.
+        let check_fee = || {
+            if gloas
+                && self.proposer_preference_fee_recipient(cluster.owner, epoch)
+                    != Some(preferences.fee_recipient)
+            {
+                return Err(Error::SpecificError(
+                    SpecificError::ProposerPreferenceFeeUnavailable,
+                ));
+            }
+            Ok(())
+        };
+        check_fee()?;
+
         let domain = self.get_domain(epoch, Domain::ProposerPreferences);
         let signing_root = preferences.signing_root(domain);
 
@@ -4434,8 +4481,15 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
 
         // Bound the wait so a no-quorum validator cannot head-of-line-block the LH service's
         // sequential per-validator loop (see `PROPOSER_PREFERENCES_COLLECTION_TIMEOUT_SLOTS`).
-        let collection_timeout =
+        let mut collection_timeout =
             self.spec.get_slot_duration() * PROPOSER_PREFERENCES_COLLECTION_TIMEOUT_SLOTS;
+        if gloas {
+            let remaining = self
+                .slot_clock
+                .duration_to_slot(proposal_slot)
+                .ok_or(SpecificError::SlotClock)?;
+            collection_timeout = collection_timeout.min(remaining);
+        }
 
         let collected = Self::collect_within(
             collection_timeout,
@@ -4461,6 +4515,12 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
                 ));
             }
         };
+        if gloas && self.slot_clock.now().ok_or(SpecificError::SlotClock)? >= proposal_slot {
+            return Err(Error::SpecificError(
+                SpecificError::SignatureCollectionFailed(CollectionError::CollectionTimeout),
+            ));
+        }
+        check_fee()?;
 
         validator_metrics::inc_counter_vec(
             &metrics::SIGNED_PROPOSER_PREFERENCES_TOTAL,

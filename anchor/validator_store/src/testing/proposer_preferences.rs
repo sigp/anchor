@@ -18,7 +18,12 @@
 //! input to that copy.
 use std::{sync::LazyLock, task::Poll, time::Duration};
 
+use builder_types::{RequestAuth, RequestAuthData};
+use database::{
+    FeeRecipientChange, FeeRecipientCheckpoint, NetworkDatabase, test_utils::generators::pubkey,
+};
 use signature_collector::{CollectionError, SignatureRequester};
+use slot_clock::SlotClock;
 use ssv_types::{OperatorId, msgid::Role, partial_sig::PartialSignatureKind};
 use types::{
     Address, ChainSpec, Domain, Epoch, EthSpec, Hash256, MainnetEthSpec, ProposerPreferences,
@@ -47,6 +52,252 @@ static METRIC_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 
 fn test_operator_ids() -> [OperatorId; 4] {
     [OperatorId(1), OperatorId(2), OperatorId(3), OperatorId(4)]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_preferences_wait_for_fee_history_without_gating_preparation() {
+    let committee = create_committee_setup(&test_operator_ids(), 1, STARTING_VALIDATOR_INDEX);
+    let pubkey = committee.validators[0].public_key;
+    let fork_epoch = Epoch::new(LOOKAHEAD_EPOCHS);
+    let harness = ValidatorStoreTestHarness::new_with_options(
+        vec![committee],
+        OperatorId(1),
+        HarnessOptions {
+            spec: gloas_at_epoch_spec(fork_epoch),
+            ..Default::default()
+        },
+    );
+
+    assert!(harness.validator_store.proposal_data(&pubkey).is_some());
+    assert!(
+        harness
+            .validator_store
+            .proposal_data_at_epoch(&pubkey, fork_epoch)
+            .is_none(),
+        "the latest fee recipient cannot be used before history covers the cutoff"
+    );
+    let slot = fork_epoch.start_slot(MainnetEthSpec::slots_per_epoch());
+    harness
+        .validator_store
+        .sign_request_auth_v1(
+            pubkey,
+            RequestAuth {
+                data: RequestAuthData::new(b"builder.example".to_vec()).unwrap(),
+                slot,
+            },
+        )
+        .await
+        .expect("request auth does not use the fee history");
+    assert_eq!(
+        harness.captured_calls.lock()[0].metadata.kind,
+        PartialSignatureKind::RequestAuth
+    );
+}
+
+fn fee_checkpoint(block_number: u64, block_timestamp: u64) -> FeeRecipientCheckpoint {
+    FeeRecipientCheckpoint {
+        block_number,
+        block_hash: [block_number as u8; 32],
+        block_timestamp,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn proposer_preferences_rechecks_fee_after_collection_and_bounds_late_retries() {
+    for late_retry in [false, true] {
+        let committee = create_committee_setup(&test_operator_ids(), 1, STARTING_VALIDATOR_INDEX);
+        let pubkey = committee.validators[0].public_key;
+        let epoch = Epoch::new(LOOKAHEAD_EPOCHS);
+        let proposal_slot = epoch.start_slot(MainnetEthSpec::slots_per_epoch());
+        let harness = ValidatorStoreTestHarness::new_with_options(
+            vec![committee],
+            OperatorId(1),
+            HarnessOptions {
+                spec: gloas_at_epoch_spec(epoch),
+                collector_success_delay: Duration::from_secs(4),
+                ..Default::default()
+            },
+        );
+        let store = &harness.validator_store;
+        store
+            .database
+            .commit_fee_recipient_range(None, fee_checkpoint(1, 10_000), &[])
+            .unwrap();
+        let mut preferences =
+            create_proposer_preferences(STARTING_VALIDATOR_INDEX as u64, proposal_slot);
+        preferences.fee_recipient = store
+            .proposal_data_at_epoch(&pubkey, epoch)
+            .unwrap()
+            .fee_recipient
+            .unwrap();
+        if late_retry {
+            harness.slot_clock.set_current_time(
+                harness.slot_clock.start_of(proposal_slot).unwrap() - Duration::from_secs(1),
+            );
+        }
+
+        let pending = store.sign_proposer_preferences(pubkey, preferences);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(harness.captured_calls.lock().len(), 1);
+        if late_retry {
+            let result = tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                Err(Error::SpecificError(
+                    SpecificError::SignatureCollectionFailed(CollectionError::CollectionTimeout)
+                ))
+            ));
+        } else {
+            store.database.set_fee_recipient_checkpoint_verified(false);
+            assert!(matches!(
+                pending.await,
+                Err(Error::SpecificError(
+                    SpecificError::ProposerPreferenceFeeUnavailable
+                ))
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_preferences_retry_uses_first_gloas_epoch_snapshot_on_reemission() {
+    let committee = create_committee_setup(&test_operator_ids(), 1, STARTING_VALIDATOR_INDEX);
+    let pubkey = committee.validators[0].public_key;
+    let epoch = Epoch::new(LOOKAHEAD_EPOCHS);
+    let harness = ValidatorStoreTestHarness::new_with_options(
+        vec![committee],
+        OperatorId(1),
+        HarnessOptions {
+            spec: gloas_at_epoch_spec(epoch),
+            ..Default::default()
+        },
+    );
+    let store = &harness.validator_store;
+    let (_, cluster) = store.get_validator_and_cluster(pubkey).unwrap();
+    let cutoff_slot = Epoch::new(1).start_slot(MainnetEthSpec::slots_per_epoch());
+    let cutoff_time = harness.slot_clock.start_of(cutoff_slot).unwrap().as_secs();
+    let cutoff = fee_checkpoint(1, cutoff_time);
+    let empty = fee_checkpoint(2, cutoff_time + 12);
+    let later = fee_checkpoint(3, cutoff_time + 24);
+    let before = Address::repeat_byte(0x42);
+    let after = Address::repeat_byte(0x43);
+    let change = |block: FeeRecipientCheckpoint, recipient| FeeRecipientChange {
+        block_number: block.block_number,
+        block_timestamp: block.block_timestamp,
+        log_index: 3,
+        owner: cluster.owner,
+        recipient,
+    };
+
+    store
+        .database
+        .commit_fee_recipient_range(None, cutoff, &[change(cutoff, before)])
+        .unwrap();
+    let lagging = NetworkDatabase::new_in_memory(&pubkey::random_rsa(), "test").unwrap();
+    lagging
+        .commit_fee_recipient_range(None, cutoff, &[change(cutoff, before)])
+        .unwrap();
+    assert!(store.proposal_data_at_epoch(&pubkey, epoch).is_none());
+    store
+        .database
+        .commit_fee_recipient_range(Some(cutoff), empty, &[])
+        .unwrap();
+    let initial = store.proposal_data_at_epoch(&pubkey, epoch).unwrap();
+    assert_eq!(initial.fee_recipient, Some(before));
+    assert_eq!(
+        lagging
+            .fee_recipient_at(cluster.owner, cutoff_time)
+            .unwrap(),
+        None
+    );
+
+    store
+        .database
+        .commit_fee_recipient_range(Some(empty), later, &[change(later, after)])
+        .unwrap();
+    let retry = store.proposal_data_at_epoch(&pubkey, epoch).unwrap();
+    assert_eq!(retry.fee_recipient, initial.fee_recipient);
+    let slot = epoch.start_slot(MainnetEthSpec::slots_per_epoch());
+    let mut preferences = create_proposer_preferences(STARTING_VALIDATOR_INDEX as u64, slot);
+    preferences.fee_recipient = retry.fee_recipient.unwrap();
+    lagging
+        .commit_fee_recipient_range(Some(cutoff), empty, &[])
+        .unwrap();
+    let mut lagging_preferences = preferences.clone();
+    lagging_preferences.fee_recipient = lagging
+        .fee_recipient_at(cluster.owner, cutoff_time)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        expected_signing_root(
+            &lagging_preferences,
+            &harness.spec,
+            harness.genesis_validators_root,
+            epoch
+        ),
+        expected_signing_root(
+            &preferences,
+            &harness.spec,
+            harness.genesis_validators_root,
+            epoch
+        ),
+    );
+    let original = store
+        .sign_proposer_preferences(pubkey, preferences.clone())
+        .await
+        .unwrap();
+    preferences.dependent_root = Hash256::repeat_byte(0x44);
+    let signed = store
+        .sign_proposer_preferences(pubkey, preferences.clone())
+        .await
+        .unwrap();
+    assert_eq!(signed.message, preferences);
+    assert_ne!(
+        signed.message.dependent_root,
+        original.message.dependent_root
+    );
+    assert_eq!(signed.message.fee_recipient, original.message.fee_recipient);
+
+    // The callback's data was buffered by Lighthouse. A changed checkpoint now makes that
+    // buffered address ineligible for signing.
+    store.database.set_fee_recipient_checkpoint_verified(false);
+    assert!(matches!(
+        store.sign_proposer_preferences(pubkey, preferences).await,
+        Err(Error::SpecificError(
+            SpecificError::ProposerPreferenceFeeUnavailable
+        ))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_preferences_cutoff_saturates_at_genesis() {
+    let committee = create_committee_setup(&test_operator_ids(), 1, STARTING_VALIDATOR_INDEX);
+    let pubkey = committee.validators[0].public_key;
+    let epoch = Epoch::new(0);
+    let harness = ValidatorStoreTestHarness::new_with_options(
+        vec![committee],
+        OperatorId(1),
+        HarnessOptions {
+            spec: gloas_at_epoch_spec(epoch),
+            ..Default::default()
+        },
+    );
+    let store = &harness.validator_store;
+    let (_, cluster) = store.get_validator_and_cluster(pubkey).unwrap();
+    store
+        .database
+        .commit_fee_recipient_range(None, fee_checkpoint(1, 12), &[])
+        .unwrap();
+    assert_eq!(
+        store
+            .proposal_data_at_epoch(&pubkey, epoch)
+            .unwrap()
+            .fee_recipient,
+        Some(cluster.owner),
+    );
 }
 
 /// Builds a `ProposerPreferences` fixture. The store signs whatever it is handed, so a fixed
@@ -129,6 +380,25 @@ async fn proposer_preferences_reconstruction_threshold() {
         Slot::new(TEST_SLOT + MainnetEthSpec::slots_per_epoch() * LOOKAHEAD_EPOCHS);
     let preferences =
         create_proposer_preferences(STARTING_VALIDATOR_INDEX as u64, future_proposal_slot);
+    let (_, cluster) = harness
+        .validator_store
+        .get_validator_and_cluster(pubkey)
+        .unwrap();
+    harness
+        .validator_store
+        .database
+        .commit_fee_recipient_range(
+            None,
+            fee_checkpoint(2, 10_000),
+            &[FeeRecipientChange {
+                block_number: 1,
+                log_index: 0,
+                block_timestamp: 1,
+                owner: cluster.owner,
+                recipient: preferences.fee_recipient,
+            }],
+        )
+        .unwrap();
 
     // Act
     let result = harness
