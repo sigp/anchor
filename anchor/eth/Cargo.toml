@@ -32,7 +32,9 @@ tracing = { workspace = true }
 types = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 bls = { workspace = true }
 database = { workspace = true, features = ["test-utils"] }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = "0.3"

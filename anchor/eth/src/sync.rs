@@ -10,7 +10,7 @@ use alloy::{
     providers::{Provider, ProviderBuilder, RootProvider, WsConnect},
     rpc::types::{Filter, Header, Log, SyncStatus},
     sol_types::SolEvent,
-    transports::{RpcError, TransportErrorKind},
+    transports::{RpcError, TransportError, TransportErrorKind},
 };
 use database::{NetworkDatabase, SlashingProtection};
 use futures::{Stream, StreamExt, stream::FuturesOrdered};
@@ -28,9 +28,10 @@ use tracing::{debug, error, info, instrument, trace, warn};
 use crate::{
     error::ExecutionError,
     event_processor::{EventProcessor, Mode},
+    fee_recipient_sync::FeeRecipientSyncer,
     generated::SSVContract,
     index_sync, metrics,
-    util::http_with_timeout_and_fallback,
+    util::{fee_history_http_providers, http_with_timeout_and_fallback},
     voluntary_exit_processor::ExitTx,
 };
 
@@ -66,7 +67,30 @@ const KEYSPLIT_EVENTS: &[&str] = &[
 ];
 
 /// Batch size for log fetching
-const BATCH_SIZE: u64 = 10000;
+pub(super) const BATCH_SIZE: u64 = 10000;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LogRequestTimeout {
+    Propagate,
+    Subdivide,
+}
+
+impl LogRequestTimeout {
+    fn should_subdivide(self, error: &TransportError) -> bool {
+        match error {
+            RpcError::Transport(TransportErrorKind::HttpError(_)) | RpcError::ErrorResp(_) => true,
+            // Fee history uses a total request deadline. A slow log query can succeed in halves.
+            RpcError::Transport(TransportErrorKind::Custom(source))
+                if matches!(self, Self::Subdivide) =>
+            {
+                source
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|error| error.is_timeout() && !error.is_connect())
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Log after this many batches have been processed
 const LOG_AFTER_BATCHES: u64 = 50;
@@ -79,7 +103,7 @@ const INITIAL_BACKOFF_MS: u64 = 100; // Start with 100ms delay
 const MAX_BACKOFF_MS: u64 = 30_000; // Don't wait longer than 30 seconds
 
 // Block follow distance
-const FOLLOW_DISTANCE: u64 = 8;
+pub(super) const FOLLOW_DISTANCE: u64 = 8;
 
 // Maximum time to wait for the next block on the live `subscribe_blocks` stream
 // before assuming the WebSocket has gone stale and forcing a full reconnect.
@@ -240,6 +264,20 @@ impl SsvEventSyncer {
     // Get access to the current status of the sync
     pub fn is_synced(&self) -> watch::Receiver<bool> {
         self.is_synced.subscribe()
+    }
+
+    /// Index fees independently of the shared registry sync and its readiness flag.
+    pub fn sync_fee_recipients(
+        &self,
+        http_urls: &[SensitiveUrl],
+    ) -> impl Future<Output = ()> + Send + 'static {
+        FeeRecipientSyncer {
+            providers: fee_history_http_providers(http_urls),
+            db: self.event_processor.db.clone(),
+            contract: self.network.ssv_contract,
+            deployment_block: self.network.ssv_contract_block,
+        }
+        .run()
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -432,9 +470,14 @@ impl SsvEventSyncer {
                 .step_by(BATCH_SIZE as usize)
                 .map(|start| async move {
                     let (start, end) = (start, min(start + BATCH_SIZE - 1, end_block));
-                    let logs = self
-                        .fetch_logs(start, end, contract_address, events)
-                        .await?;
+                    let logs = Self::fetch_logs(
+                        self.rpc_client.clone(),
+                        start,
+                        end,
+                        contract_address,
+                        events,
+                    )
+                    .await?;
                     Result::<Batch, ExecutionError>::Ok(Batch {
                         logs,
                         end_block: end,
@@ -550,16 +593,37 @@ impl SsvEventSyncer {
     // RPC providers cap the size of a `getLogs` response, so a range that is too busy is rejected
     // rather than returned. When that happens the range is split in half and each half is fetched
     // separately, repeating down to a single block before giving up.
-    #[instrument(skip(self, deployment_address, events), level = "debug")]
-    fn fetch_logs(
-        &self,
+    pub(super) fn fetch_logs(
+        rpc_client: RootProvider,
         from_block: u64,
         to_block: u64,
         deployment_address: Address,
         events: &[&str],
     ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send {
+        Self::fetch_logs_with_timeout_policy(
+            rpc_client,
+            from_block,
+            to_block,
+            deployment_address,
+            events,
+            LogRequestTimeout::Propagate,
+        )
+    }
+
+    #[instrument(
+        name = "fetch_logs",
+        skip(rpc_client, deployment_address, events),
+        level = "debug"
+    )]
+    pub(super) fn fetch_logs_with_timeout_policy(
+        rpc_client: RootProvider,
+        from_block: u64,
+        to_block: u64,
+        deployment_address: Address,
+        events: &[&str],
+        timeout_policy: LogRequestTimeout,
+    ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send {
         // Setup filter and rpc client
-        let rpc_client = self.rpc_client.clone();
         let filter = Filter::new().address(deployment_address).events(events);
 
         async move {
@@ -583,16 +647,7 @@ impl SsvEventSyncer {
                         logs.extend(fetched);
                     }
                     Err(e) => {
-                        // Subdivide if we have tried more than one block and if the error may be
-                        // some kind of response size limit.
-                        let subdivide = from != to
-                            && matches!(
-                                &e,
-                                RpcError::Transport(TransportErrorKind::HttpError(_))
-                                    | RpcError::ErrorResp(_)
-                            );
-
-                        if !subdivide {
+                        if from == to || !timeout_policy.should_subdivide(&e) {
                             return Err(ExecutionError::RpcError(format!(
                                 "Error fetching logs: {e}"
                             )));
@@ -722,14 +777,14 @@ impl SsvEventSyncer {
                     block_header.number as i64,
                 );
 
-                let mut logs = self
-                    .fetch_logs(
-                        last_processed_block + 1,
-                        relevant_block,
-                        contract_address,
-                        SSV_EVENTS,
-                    )
-                    .await?;
+                let mut logs = Self::fetch_logs(
+                    self.rpc_client.clone(),
+                    last_processed_block + 1,
+                    relevant_block,
+                    contract_address,
+                    SSV_EVENTS,
+                )
+                .await?;
 
                 self.set_block_timestamps(&mut logs).await?;
 
@@ -828,6 +883,34 @@ mod live_sync_tests {
         assert!(
             matches!(result, Ok(None)),
             "expected Ok(None), got {result:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod log_request_tests {
+    use super::*;
+
+    #[test]
+    fn existing_log_error_policy_is_preserved_for_both_callers() {
+        let rpc_error = RpcError::ErrorResp(
+            serde_json::from_value(
+                serde_json::json!({"code": -32005, "message": "range too large"}),
+            )
+            .unwrap(),
+        );
+        let invalid_request = reqwest::Client::new()
+            .get("invalid url")
+            .build()
+            .unwrap_err();
+        for policy in [LogRequestTimeout::Propagate, LogRequestTimeout::Subdivide] {
+            assert!(policy.should_subdivide(&TransportErrorKind::http_error(413, String::new())));
+            assert!(policy.should_subdivide(&rpc_error));
+            assert!(!policy.should_subdivide(&TransportErrorKind::custom_str("timed out")));
+        }
+        assert!(
+            !LogRequestTimeout::Subdivide
+                .should_subdivide(&TransportErrorKind::custom(invalid_request))
         );
     }
 }

@@ -489,7 +489,7 @@ impl Client {
             exit_tx,
             slashing_protection.clone(),
             eth::Config {
-                http_urls: config.execution_nodes,
+                http_urls: config.execution_nodes.clone(),
                 ws_url: config.execution_nodes_websocket,
                 network: config.global_config.ssv_network.clone(),
             },
@@ -500,6 +500,13 @@ impl Client {
         // Access to the sync status. This can be passed around to condition duties based on whether
         // we are synced.
         let is_synced = syncer.is_synced();
+
+        if spec.is_gloas_scheduled() {
+            executor.spawn(
+                syncer.sync_fee_recipients(&config.execution_nodes),
+                "fee_recipient_syncer",
+            );
+        }
 
         executor.spawn(
             async move {

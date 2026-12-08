@@ -2,6 +2,7 @@ pub use sync::{Config, SsvEventSyncer};
 mod error;
 mod event_parser;
 pub mod event_processor;
+mod fee_recipient_sync;
 pub mod generated;
 pub mod index_sync;
 mod metrics;

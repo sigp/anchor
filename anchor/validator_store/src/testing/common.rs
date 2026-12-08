@@ -226,6 +226,7 @@ struct MockSignatureCollector {
     /// Starts from `HarnessOptions::collector_hangs`; also set by
     /// [`ValidatorStoreTestHarness::hang_signature_collection`].
     hangs: Arc<AtomicBool>,
+    success_delay: Duration,
     failing_pubkeys: FailingPubkeys,
 }
 
@@ -252,7 +253,12 @@ impl MockSignatureCollector {
             return Box::pin(async move { Err(failure) });
         }
         let sig = Signature::infinity().expect("infinity signature");
-        Box::pin(async move { Ok(Arc::new(sig)) })
+        Box::pin(async move {
+            if !self.success_delay.is_zero() {
+                tokio::time::sleep(self.success_delay).await;
+            }
+            Ok(Arc::new(sig))
+        })
     }
 }
 
@@ -324,6 +330,7 @@ impl SignatureCollecting for MockSignatureCollector {
 fn create_mock_collector(
     failure: Option<CollectionError>,
     hang: bool,
+    success_delay: Duration,
 ) -> (
     Box<dyn SignatureCollecting>,
     CapturedCalls,
@@ -340,6 +347,7 @@ fn create_mock_collector(
         failure,
         fails: Arc::clone(&fails),
         hangs: Arc::clone(&hangs),
+        success_delay,
         failing_pubkeys: Arc::clone(&failing_pubkeys),
     };
     (Box::new(mock), captured, fails, hangs, failing_pubkeys)
@@ -470,6 +478,7 @@ pub(super) struct HarnessOptions {
     /// never resolves, modeling a quorum that never forms. Used to drive the production
     /// collection-timeout path. Takes precedence over `collector_failure`.
     pub(super) collector_hangs: bool,
+    pub(super) collector_success_delay: Duration,
     pub(super) disable_slashing_protection: bool,
     /// Chain spec to wire into the store. Defaults to `ChainSpec::mainnet()`, under which
     /// `TEST_SLOT` is pre-Electra. Tests that need a specific fork at `TEST_SLOT` (Electra or
@@ -496,6 +505,7 @@ impl Default for HarnessOptions {
         Self {
             collector_failure: None,
             collector_hangs: false,
+            collector_success_delay: Duration::ZERO,
             // Slashing protection is disabled by default; most tests do not exercise it. When a
             // test enables it, the harness registers every configured validator in the slashing
             // DB so the signing paths can record and check attestations.
@@ -642,7 +652,11 @@ impl ValidatorStoreTestHarness {
             signature_collection_fails,
             signature_collection_hangs,
             failing_pubkeys,
-        ) = create_mock_collector(options.collector_failure, options.collector_hangs);
+        ) = create_mock_collector(
+            options.collector_failure,
+            options.collector_hangs,
+            options.collector_success_delay,
+        );
 
         // Database
         let database = Arc::new(

@@ -11,19 +11,101 @@ use crate::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NetworkDatabase, PendingStateUpdates, test_utils::commit_and_publish};
+    use crate::{
+        FeeRecipientChange, FeeRecipientCheckpoint, NetworkDatabase, PendingStateUpdates,
+        test_utils::commit_and_publish,
+    };
 
     const TEST_NETWORK_1: &str = "testnet1";
     const TEST_NETWORK_2: &str = "testnet2";
     const PRODUCTION_BASELINE_MIGRATION_VERSION: i32 = 1;
     const PRE_SHARE_KEY_INDEX_MIGRATION_VERSION: i32 = 2;
     const SHARE_KEY_INDEX_MIGRATION_VERSION: i32 = 3;
-    const CURRENT_SCHEMA_MIGRATIONS: [i32; 3] = [
+    const FEE_RECIPIENT_HISTORY_MIGRATION_VERSION: i32 = 4;
+    const CURRENT_SCHEMA_MIGRATIONS: [i32; 4] = [
         PRODUCTION_BASELINE_MIGRATION_VERSION,
         PRE_SHARE_KEY_INDEX_MIGRATION_VERSION,
         SHARE_KEY_INDEX_MIGRATION_VERSION,
+        FEE_RECIPIENT_HISTORY_MIGRATION_VERSION,
     ];
     const SEEDED_BLOCK_NUMBER: u64 = 42;
+
+    #[test]
+    fn fee_recipient_backfill_recovers_the_cutoff_after_a_v2_upgrade() {
+        use types::Address;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let owner = Address::repeat_byte(1);
+        let historical_fee = Address::repeat_byte(2);
+        let current_fee = Address::repeat_byte(3);
+        let mut conn = Connection::open(&path).unwrap();
+        schema::migrations::runner()
+            .set_target(refinery::Target::Version(
+                PRE_SHARE_KEY_INDEX_MIGRATION_VERSION,
+            ))
+            .run(&mut conn)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO metadata (schema_version, domain_type, block_number, network_name)
+             VALUES (4, 0, ?1, ?2)",
+            params![SEEDED_BLOCK_NUMBER, TEST_NETWORK_1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO owners (owner, fee_recipient) VALUES (?1, ?2)",
+            params![owner.to_string(), current_fee.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let key = generators::pubkey::random_rsa();
+        let db = NetworkDatabase::new(&path, &key, TEST_NETWORK_1).unwrap();
+        assert_eq!(db.state().get_last_processed_block(), SEEDED_BLOCK_NUMBER);
+        assert_eq!(db.fee_recipient_at(owner, 24).unwrap(), None);
+
+        let changes = [
+            FeeRecipientChange {
+                block_number: 1,
+                log_index: 0,
+                block_timestamp: 12,
+                owner,
+                recipient: historical_fee,
+            },
+            FeeRecipientChange {
+                block_number: 3,
+                log_index: 0,
+                block_timestamp: 36,
+                owner,
+                recipient: current_fee,
+            },
+        ];
+        db.commit_fee_recipient_range(
+            None,
+            FeeRecipientCheckpoint {
+                block_number: 4,
+                block_hash: [4; 32],
+                block_timestamp: 48,
+            },
+            &changes,
+        )
+        .unwrap();
+        assert_eq!(
+            db.fee_recipient_at(owner, 24).unwrap(),
+            Some(historical_fee)
+        );
+        assert_eq!(db.state().get_last_processed_block(), SEEDED_BLOCK_NUMBER);
+        let conn = db.connection().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT fee_recipient FROM owners WHERE owner = ?1",
+                [owner.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+            current_fee.to_string(),
+        );
+    }
 
     #[test]
     fn test_new_database_creation() {
