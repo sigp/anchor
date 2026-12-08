@@ -15,7 +15,7 @@ use crate::{
     error::ExecutionError,
     event_parser::EventDecoder,
     generated::SSVContract::FeeRecipientAddressUpdated,
-    sync::{BATCH_SIZE, FOLLOW_DISTANCE, SYNC_RECHECK_INTERVAL, SsvEventSyncer},
+    sync::{BATCH_SIZE, FOLLOW_DISTANCE, LogRequestTimeout, SYNC_RECHECK_INTERVAL, SsvEventSyncer},
 };
 
 pub(super) struct FeeRecipientSyncer {
@@ -101,12 +101,13 @@ impl FeeRecipientSyncer {
             .min(registry_head);
         let to = target.min(from.saturating_add(BATCH_SIZE - 1));
         let end = block_at(provider, to).await?;
-        let logs = SsvEventSyncer::fetch_logs(
+        let logs = SsvEventSyncer::fetch_logs_with_timeout_policy(
             provider.clone(),
             from,
             to,
             self.contract,
             &[FeeRecipientAddressUpdated::SIGNATURE],
+            LogRequestTimeout::Subdivide,
         )
         .await?;
         let mut blocks = HashMap::from([(to, end)]);
@@ -232,6 +233,8 @@ fn log_position(log: &Log, from: u64, to: u64) -> Result<(u64, u64), ExecutionEr
 
 #[cfg(test)]
 mod tests {
+    mod timeouts;
+
     use alloy::{
         primitives::B256,
         rpc::{client::RpcClient, types::Block},
