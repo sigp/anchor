@@ -57,7 +57,9 @@ impl ValidatorStoreTestState {
 
     /// Fixture on a Gloas-at-genesis spec.
     fn gloas() -> ValidatorStoreTestState {
-        ValidatorStoreTestState::new(gloas_at_genesis_spec())
+        let state = ValidatorStoreTestState::new(gloas_at_genesis_spec());
+        state.harness.verify_empty_fee_history();
+        state
     }
 
     /// Fixture on an Electra-at-genesis spec.

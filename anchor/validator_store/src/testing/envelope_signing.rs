@@ -1,24 +1,27 @@
 //! SIP-94 proposer folding and local envelope publication regressions.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bls::{FixedBytesExtended, PublicKeyBytes};
+use database::FeeRecipientChange;
 use eth2::types::FullBlockContents;
 use qbft_manager::{LEGACY_PROPOSER_ROUND_TIMEOUT, PROPOSER_ROUND_TIMEOUT, TimeoutMode};
 use slot_clock::SlotClock;
 use ssv_types::{
     OperatorId,
     consensus::{
-        BEACON_ROLE_PROPOSER, DataVersion, GloasProposalData, ProposerConsensusData, ValidatorDuty,
+        BEACON_ROLE_PROPOSER, BidFeeRecipientError, DataVersion, GloasProposalData,
+        ProposerConsensusData, ValidatorDuty,
     },
     msgid::Role,
     partial_sig::PartialSignatureKind,
 };
 use ssz::Encode;
 use ssz_types::VariableList;
+use tokio::sync::Barrier;
 use tree_hash::TreeHash;
 use types::{
-    BeaconBlock, BeaconBlockGloas, ChainSpec, Domain, EmptyBlock, EthSpec,
+    Address, BeaconBlock, BeaconBlockGloas, ChainSpec, Domain, EmptyBlock, EthSpec,
     ExecutionPayloadEnvelope, ExecutionPayloadGloas, ExecutionRequestsGloas, ForkName, Hash256,
     MainnetEthSpec, SignedRoot, SigningData, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
@@ -53,11 +56,9 @@ fn harness() -> (ValidatorStoreTestHarness, PublicKeyBytes) {
 fn block(spec: &ChainSpec, builder_index: u64) -> BeaconBlock<MainnetEthSpec> {
     let mut block = BeaconBlockGloas::<MainnetEthSpec>::empty(spec);
     block.slot = Slot::new(TEST_SLOT);
-    block
-        .body
-        .signed_execution_payload_bid
-        .message
-        .builder_index = builder_index;
+    let bid = &mut block.body.signed_execution_payload_bid.message;
+    bid.slot = block.slot;
+    bid.builder_index = builder_index;
     block
         .body
         .signed_execution_payload_bid
@@ -125,7 +126,7 @@ fn decision(
         duty: ValidatorDuty {
             r#type: BEACON_ROLE_PROPOSER,
             pub_key: pubkey,
-            slot: Slot::new(TEST_SLOT),
+            slot: block.slot,
             validator_index: setup.validators[0].index.unwrap(),
             committee_index: 0,
             committee_length: 0,
@@ -242,6 +243,7 @@ async fn external_local_candidate_signs_decided_self_build_without_local_payload
             ..options()
         },
     );
+    harness.verify_empty_fee_history();
     let expected = BlindedExecutionPayloadEnvelope::from_full(&decided_envelope)
         .signing_root(domain(&harness, Domain::BeaconBuilder));
 
@@ -290,6 +292,7 @@ async fn decided_external_builder_sends_only_block_share() {
             ..options()
         },
     );
+    harness.verify_empty_fee_history();
     let local = block(&spec, BUILDER_INDEX_SELF_BUILD);
     let local_envelope = envelope(&local);
 
@@ -319,6 +322,225 @@ async fn decided_external_builder_sends_only_block_share() {
     let calls = harness.captured_calls.lock();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].envelope_signing_root, None);
+}
+
+/// A zero-value external bid may pay directly through execution and still has a fee recipient.
+fn external_block(spec: &ChainSpec, recipient: Address, value: u64) -> BeaconBlock<MainnetEthSpec> {
+    let mut block = block(spec, EXTERNAL_BUILDER);
+    let BeaconBlock::Gloas(gloas) = &mut block else {
+        unreachable!()
+    };
+    let bid = &mut gloas.body.signed_execution_payload_bid.message;
+    bid.fee_recipient = recipient;
+    bid.value = value;
+    if value == 0 {
+        bid.execution_payment = 42;
+    }
+    block
+}
+
+#[tokio::test]
+async fn external_bid_needs_verified_cutoff_recipient_before_consensus() {
+    let (harness, pubkey) = harness();
+    let store = &harness.validator_store;
+    let (_, cluster) = store.get_validator_and_cluster(pubkey).unwrap();
+    let before = Address::repeat_byte(0x41);
+    let after = Address::repeat_byte(0x42);
+    let propose = |recipient, value| {
+        store.sign_block(
+            pubkey,
+            UnsignedBlock::Full(FullBlockContents::Block(external_block(
+                &harness.spec,
+                recipient,
+                value,
+            ))),
+            Slot::new(TEST_SLOT),
+            None,
+        )
+    };
+
+    assert!(matches!(
+        propose(before, 1).await,
+        Err(Error::SpecificError(SpecificError::BidFeeRecipient(
+            BidFeeRecipientError::Unavailable
+        )))
+    ));
+    // At the genesis duty's inclusive cutoff the recipient is A. The next block changes it to B.
+    let changes =
+        [(1, 0, before), (2, 12, after)].map(|(block_number, block_timestamp, recipient)| {
+            FeeRecipientChange {
+                block_number,
+                block_timestamp,
+                log_index: 0,
+                owner: cluster.owner,
+                recipient,
+            }
+        });
+    store
+        .database
+        .commit_fee_recipient_range(None, fee_checkpoint(2, 12), &changes)
+        .unwrap();
+    for value in [1, 0] {
+        assert!(matches!(propose(after, value).await,
+            Err(Error::SpecificError(SpecificError::BidFeeRecipient(BidFeeRecipientError::Mismatch { expected, got }))) if expected == before && got == after));
+    }
+    assert!(harness.captured_consensus_timeouts.lock().is_empty());
+    assert!(harness.captured_calls.lock().is_empty());
+
+    assert!(propose(before, 0).await.is_ok());
+    assert_eq!(harness.captured_consensus_timeouts.lock().len(), 1);
+    let calls = harness.captured_calls.lock();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].envelope_signing_root.is_none());
+}
+
+#[tokio::test]
+async fn decided_external_mismatch_is_rejected_after_self_build_seed() {
+    let (setup, pubkey) = committee();
+    let spec = gloas_at_genesis_spec();
+    let wrong_recipient = Address::repeat_byte(0x42);
+    let winner = external_block(&spec, wrong_recipient, 0);
+    let decided = decision(&setup, pubkey, &winner, Hash256::ZERO);
+    let harness = ValidatorStoreTestHarness::new_with_options(
+        vec![setup],
+        OperatorId(1),
+        HarnessOptions {
+            decider: MockConsensusDecider::fixed_after_barrier(&decided, 1),
+            ..options()
+        },
+    );
+    harness.verify_empty_fee_history();
+    let local = block(&spec, BUILDER_INDEX_SELF_BUILD);
+    let payload_root = envelope(&local).payload.tree_hash_root();
+
+    let result = harness
+        .validator_store
+        .sign_block(
+            pubkey,
+            UnsignedBlock::Full(FullBlockContents::Block(local)),
+            Slot::new(TEST_SLOT),
+            Some(payload_root),
+        )
+        .await;
+
+    assert!(matches!(result,
+        Err(Error::SpecificError(SpecificError::BidFeeRecipient(BidFeeRecipientError::Mismatch { expected, got }))) if expected == Address::ZERO && got == wrong_recipient));
+    assert_eq!(harness.captured_consensus_timeouts.lock().len(), 1);
+    assert!(harness.captured_calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn external_winner_rechecks_coverage_after_consensus() {
+    let (setup, pubkey) = committee();
+    let spec = gloas_at_genesis_spec();
+    let local = external_block(&spec, setup.cluster.owner, 1);
+    let decided = decision(&setup, pubkey, &local, Hash256::ZERO);
+    let barrier = Arc::new(Barrier::new(2));
+    let harness = ValidatorStoreTestHarness::new_with_options(
+        vec![setup],
+        OperatorId(1),
+        HarnessOptions {
+            decider: MockConsensusDecider::fixed_with_barrier(&decided, barrier.clone()),
+            ..options()
+        },
+    );
+    harness.verify_empty_fee_history();
+    let sign = harness.validator_store.sign_block(
+        pubkey,
+        UnsignedBlock::Full(FullBlockContents::Block(local)),
+        Slot::new(TEST_SLOT),
+        None,
+    );
+
+    tokio::pin!(sign);
+    assert!(futures::poll!(&mut sign).is_pending());
+    assert_eq!(harness.captured_consensus_timeouts.lock().len(), 1);
+    harness
+        .validator_store
+        .database
+        .set_fee_recipient_checkpoint_verified(false);
+    barrier.wait().await;
+
+    assert!(matches!(
+        sign.await,
+        Err(Error::SpecificError(SpecificError::BidFeeRecipient(
+            BidFeeRecipientError::Unavailable
+        )))
+    ));
+    assert!(harness.captured_calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn peer_bid_checks_candidate_builder_and_current_coverage_at_epoch_cutoff() {
+    let (mut setup, pubkey) = committee();
+    let owner = Address::repeat_byte(0x19);
+    setup.cluster.owner = owner;
+    let spec = gloas_at_genesis_spec();
+    let slot = Slot::new(3 * MainnetEthSpec::slots_per_epoch() - 1);
+    let before = Address::repeat_byte(0x41);
+    let after = Address::repeat_byte(0x42);
+    let candidate = |builder, recipient, value| {
+        let mut block = block(&spec, builder);
+        let BeaconBlock::Gloas(gloas) = &mut block else {
+            unreachable!()
+        };
+        gloas.slot = slot;
+        let bid = &mut gloas.body.signed_execution_payload_bid.message;
+        bid.slot = slot;
+        bid.fee_recipient = recipient;
+        bid.value = value;
+        if builder != BUILDER_INDEX_SELF_BUILD && value == 0 {
+            bid.execution_payment = 42;
+        }
+        let payload_root = if builder == BUILDER_INDEX_SELF_BUILD {
+            Hash256::repeat_byte(1)
+        } else {
+            Hash256::ZERO
+        };
+        decision(&setup, pubkey, &block, payload_root)
+    };
+    let self_build = candidate(BUILDER_INDEX_SELF_BUILD, after, 0);
+    let matching = candidate(EXTERNAL_BUILDER, before, 1);
+    let execution_only = candidate(EXTERNAL_BUILDER, before, 0);
+    let mismatch = candidate(EXTERNAL_BUILDER, after, 1);
+    let mismatch_execution_only = candidate(EXTERNAL_BUILDER, after, 0);
+    let harness =
+        ValidatorStoreTestHarness::new_with_options(vec![setup], OperatorId(1), options());
+    let store = &harness.validator_store;
+    let validator = store.create_proposer_consensus_data_validator(pubkey, owner, slot);
+    let valid = |value, local| validator.do_validation(value, local).is_ok();
+
+    assert!(!valid(&matching, &self_build));
+    assert!(valid(&self_build, &matching));
+    // At the last slot of epoch 2 the preference still uses epoch 1's start as its cutoff.
+    let cutoff = harness
+        .slot_clock
+        .start_of(Slot::new(MainnetEthSpec::slots_per_epoch()))
+        .unwrap()
+        .as_secs();
+    let changes = [(1, cutoff, before), (2, cutoff + 1, after)].map(
+        |(block_number, block_timestamp, recipient)| FeeRecipientChange {
+            block_number,
+            block_timestamp,
+            log_index: 0,
+            owner,
+            recipient,
+        },
+    );
+    store
+        .database
+        .commit_fee_recipient_range(None, fee_checkpoint(2, cutoff + 1), &changes)
+        .unwrap();
+    assert!(valid(&matching, &self_build));
+    assert!(valid(&execution_only, &self_build));
+    assert!(!valid(&mismatch, &self_build));
+    assert!(!valid(&mismatch_execution_only, &self_build));
+
+    store.database.set_fee_recipient_checkpoint_verified(false);
+    assert!(!valid(&matching, &self_build));
+    assert!(valid(&self_build, &matching));
+    store.database.set_fee_recipient_checkpoint_verified(true);
+    assert!(valid(&matching, &self_build));
 }
 
 #[tokio::test]
@@ -634,6 +856,8 @@ async fn block_consensus_uses_configured_proposer_round_timeout() {
                 ..options()
             },
         );
+
+        harness.verify_empty_fee_history();
 
         // Act: run a Gloas block duty through the real consensus call.
         harness

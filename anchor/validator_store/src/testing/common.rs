@@ -16,7 +16,7 @@ use std::{
 };
 
 use bls::{AggregateSignature, FixedBytesExtended, PublicKeyBytes, Signature};
-use database::{NetworkDatabase, PendingStateUpdates};
+use database::{FeeRecipientCheckpoint, NetworkDatabase, PendingStateUpdates};
 use fork::{Fork, ForkSchedule};
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -121,8 +121,12 @@ impl MockConsensusDecider {
 
     /// Decides every seed as `value` once `parties` callers have reached the barrier.
     pub(super) fn fixed_after_barrier<D: Encode>(value: &D, parties: usize) -> Self {
+        Self::fixed_with_barrier(value, Arc::new(Barrier::new(parties)))
+    }
+
+    pub(super) fn fixed_with_barrier<D: Encode>(value: &D, barrier: Arc<Barrier>) -> Self {
         Self {
-            fixed_decision: Some((value.as_ssz_bytes(), Arc::new(Barrier::new(parties)))),
+            fixed_decision: Some((value.as_ssz_bytes(), barrier)),
             ..Self::default()
         }
     }
@@ -577,7 +581,23 @@ pub(super) struct ValidatorStoreTestHarness {
     _exit_signal: async_channel::Sender<()>,
 }
 
+pub(super) fn fee_checkpoint(block_number: u64, block_timestamp: u64) -> FeeRecipientCheckpoint {
+    FeeRecipientCheckpoint {
+        block_number,
+        block_hash: [block_number as u8; 32],
+        block_timestamp,
+    }
+}
+
 impl ValidatorStoreTestHarness {
+    /// Verify an empty history past the genesis cutoff, so the share owner is the recipient.
+    pub(super) fn verify_empty_fee_history(&self) {
+        self.validator_store
+            .database
+            .commit_fee_recipient_range(None, fee_checkpoint(1, SLOT_DURATION_SECS), &[])
+            .unwrap();
+    }
+
     pub(super) fn new(committee_setups: Vec<CommitteeSetup>, our_operator_id: OperatorId) -> Self {
         Self::new_with_options(committee_setups, our_operator_id, HarnessOptions::default())
     }

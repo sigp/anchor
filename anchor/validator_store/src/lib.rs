@@ -49,10 +49,10 @@ use ssv_types::{
     consensus::{
         AggregatorCommitteeConsensusData, AggregatorCommitteeDataValidator, BEACON_ROLE_AGGREGATOR,
         BEACON_ROLE_PROPOSER, BEACON_ROLE_SYNC_COMMITTEE_CONTRIBUTION, BeaconVote,
-        BeaconVoteValidator, Contribution, ContributionWrapper, Contributions, DataVersion,
-        ForkDecodeError, GloasBeaconVote, GloasBeaconVoteValidator, GloasProposalData,
-        ProposerConsensusData, ProposerConsensusDataValidator, QbftData, SelectionProofBatchId,
-        ValidatorDuty,
+        BeaconVoteValidator, BidFeeRecipientError, Contribution, ContributionWrapper,
+        Contributions, DataVersion, ForkDecodeError, GloasBeaconVote, GloasBeaconVoteValidator,
+        GloasProposalData, ProposerConsensusData, ProposerConsensusDataValidator, QbftData,
+        SelectionProofBatchId, ValidatorDuty, validate_bid_fee_recipient,
     },
     msgid::Role,
     partial_sig::PartialSignatureKind,
@@ -594,12 +594,24 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         })
     }
 
-    fn proposer_preference_fee_recipient(&self, owner: Address, epoch: Epoch) -> Option<Address> {
+    fn proposer_preference_fee_cutoff(&self, epoch: Epoch) -> Option<u64> {
         let cutoff_slot = epoch
             .saturating_sub(self.spec.min_seed_lookahead)
             .start_slot(E::slots_per_epoch());
-        let cutoff = self.slot_clock.start_of(cutoff_slot)?.as_secs();
-        match self.database.fee_recipient_at(owner, cutoff) {
+        Some(self.slot_clock.start_of(cutoff_slot)?.as_secs())
+    }
+
+    fn proposer_preference_fee_recipient(&self, owner: Address, epoch: Epoch) -> Option<Address> {
+        let cutoff = self.proposer_preference_fee_cutoff(epoch)?;
+        Self::fee_recipient_at(&self.database, owner, cutoff)
+    }
+
+    fn fee_recipient_at(
+        database: &NetworkDatabase,
+        owner: Address,
+        cutoff: u64,
+    ) -> Option<Address> {
+        match database.fee_recipient_at(owner, cutoff) {
             Ok(fee_recipient) => fee_recipient,
             Err(error) => {
                 warn!(%owner, cutoff, %error, "Could not read proposer preference fee recipient");
@@ -1017,16 +1029,19 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             validator_sync_committee_indices: Default::default(),
         };
 
+        let expected_fee_recipient =
+            || self.proposer_preference_fee_recipient(cluster.owner, block.epoch());
         let proposal_bytes = if let BeaconBlockRef::Gloas(gloas) = block {
+            let bid = &gloas.body.signed_execution_payload_bid.message;
+            validate_bid_fee_recipient(
+                bid.builder_index,
+                bid.fee_recipient,
+                expected_fee_recipient,
+            )
+            .map_err(SpecificError::BidFeeRecipient)?;
             let payload_root = match local_payload_root {
                 Some(root) => root,
-                None if gloas
-                    .body
-                    .signed_execution_payload_bid
-                    .message
-                    .builder_index
-                    == BUILDER_INDEX_SELF_BUILD =>
-                {
+                None if bid.builder_index == BUILDER_INDEX_SELF_BUILD => {
                     return Err(Error::SpecificError(SpecificError::MissingLocalPayloadRoot));
                 }
                 None => Hash256::ZERO,
@@ -1054,7 +1069,11 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             })?,
         };
 
-        let data_validator = self.create_proposer_consensus_data_validator(validator.public_key);
+        let data_validator = self.create_proposer_consensus_data_validator(
+            validator.public_key,
+            cluster.owner,
+            slot,
+        );
 
         // Initiate QBFT consensus for this block proposal
         let completed = self
@@ -1086,6 +1105,13 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             && let UnsignedBlock::Full(FullBlockContents::Block(decided_block)) = &unsigned_block
             && let Ok(bid) = decided_block.body().signed_execution_payload_bid()
         {
+            // Coverage may have changed during QBFT, and the winning bid can differ from ours.
+            validate_bid_fee_recipient(
+                bid.message().builder_index(),
+                bid.message().fee_recipient(),
+                expected_fee_recipient,
+            )
+            .map_err(SpecificError::BidFeeRecipient)?;
             let decided_root = decided_block.canonical_root();
             let context = DecidedBlockContext {
                 payload_root,
@@ -1695,13 +1721,18 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
     fn create_proposer_consensus_data_validator(
         &self,
         validator_pubkey: PublicKeyBytes,
+        owner: Address,
+        slot: Slot,
     ) -> Box<ProposerConsensusDataValidator<E>> {
+        let database = Arc::clone(&self.database);
+        let cutoff = self.proposer_preference_fee_cutoff(slot.epoch(E::slots_per_epoch()));
         Box::new(ProposerConsensusDataValidator::new(
             Arc::clone(&self.slashing_protection),
             self.disable_slashing_protection,
             self.spec.clone(),
             validator_pubkey,
             self.genesis_validators_root,
+            move || Self::fee_recipient_at(&database, owner, cutoff?),
         ))
     }
 
@@ -1829,7 +1860,11 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
                             )))
                         })?,
                     },
-                    self.create_proposer_consensus_data_validator(aggregate.pubkey),
+                    self.create_proposer_consensus_data_validator(
+                        aggregate.pubkey,
+                        cluster.owner,
+                        message.aggregate().data().slot,
+                    ),
                     timeout_mode,
                     &cluster.cluster_members,
                 )
@@ -1970,7 +2005,11 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
                             )))
                         })?,
                     },
-                    self.create_proposer_consensus_data_validator(aggregator_pubkey),
+                    self.create_proposer_consensus_data_validator(
+                        aggregator_pubkey,
+                        cluster.owner,
+                        slot,
+                    ),
                     timeout_mode,
                     &cluster.cluster_members,
                 )
@@ -3106,6 +3145,7 @@ pub enum SpecificError {
     Unsupported,
     /// The canonical fee snapshot is unavailable or changed since the preference was prepared.
     ProposerPreferenceFeeUnavailable,
+    BidFeeRecipient(BidFeeRecipientError),
     SignatureCollectionFailed(CollectionError),
     /// Collection timed out before or during the slot from which peers are expected to have
     /// emitted (SIP-94 §5), allowing shares time to arrive. The caller can retry without treating
