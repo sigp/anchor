@@ -429,8 +429,13 @@ async fn decided_external_mismatch_is_rejected_after_self_build_seed() {
     assert!(harness.captured_calls.lock().is_empty());
 }
 
-#[tokio::test]
-async fn external_winner_rechecks_coverage_after_consensus() {
+/// Poll a verified external proposal to the QBFT barrier with the database connection free.
+/// The caller can now hold the only connection without affecting the local proposal check.
+async fn external_winner_at_consensus() -> (
+    ValidatorStoreTestHarness,
+    Arc<Barrier>,
+    impl Future<Output = Result<validator_store::SignedBlock<MainnetEthSpec>, Error>> + Unpin,
+) {
     let (setup, pubkey) = committee();
     let spec = gloas_at_genesis_spec();
     let local = external_block(&spec, setup.cluster.owner, 1);
@@ -445,29 +450,128 @@ async fn external_winner_rechecks_coverage_after_consensus() {
         },
     );
     harness.verify_empty_fee_history();
-    let sign = harness.validator_store.sign_block(
-        pubkey,
-        UnsignedBlock::Full(FullBlockContents::Block(local)),
-        Slot::new(TEST_SLOT),
-        None,
-    );
-
-    tokio::pin!(sign);
+    let store = harness.validator_store.clone();
+    let mut sign = Box::pin(async move {
+        store
+            .sign_block(
+                pubkey,
+                UnsignedBlock::Full(FullBlockContents::Block(local)),
+                Slot::new(TEST_SLOT),
+                None,
+            )
+            .await
+    });
     assert!(futures::poll!(&mut sign).is_pending());
     assert_eq!(harness.captured_consensus_timeouts.lock().len(), 1);
-    harness
-        .validator_store
-        .database
-        .set_fee_recipient_checkpoint_verified(false);
+    (harness, barrier, sign)
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_winner_rechecks_coverage_after_consensus() {
+    for busy in [false, true] {
+        let (harness, barrier, mut sign) = external_winner_at_consensus().await;
+        let db = &harness.validator_store.database;
+        let _held = busy.then(|| db.connection().unwrap());
+        db.set_fee_recipient_checkpoint_verified(false);
+        barrier.wait().await;
+
+        // Loss of verified coverage is terminal even if the connection is also busy.
+        assert!(matches!(
+            futures::poll!(&mut sign),
+            std::task::Poll::Ready(Err(Error::SpecificError(SpecificError::BidFeeRecipient(
+                BidFeeRecipientError::Unavailable
+            ))))
+        ));
+        assert!(harness.captured_calls.lock().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_winner_recovers_when_database_connection_returns() {
+    let (harness, barrier, mut sign) = external_winner_at_consensus().await;
+    let held = harness.validator_store.database.connection().unwrap();
     barrier.wait().await;
 
-    assert!(matches!(
-        sign.await,
-        Err(Error::SpecificError(SpecificError::BidFeeRecipient(
-            BidFeeRecipientError::Unavailable
-        )))
-    ));
+    assert!(futures::poll!(&mut sign).is_pending());
     assert!(harness.captured_calls.lock().is_empty());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(&mut sign).is_pending());
+    drop(held);
+    let released = tokio::time::Instant::now();
+    sign.await
+        .expect("verified external winner should sign after contention clears");
+    assert!(released.elapsed() <= Duration::from_millis(5));
+    let calls = harness.captured_calls.lock();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].metadata.role, Role::Proposer);
+    assert_eq!(calls[0].metadata.kind, PartialSignatureKind::PostConsensus);
+    assert!(calls[0].envelope_signing_root.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_winner_stops_waiting_for_busy_database_by_budget_and_slot_end() {
+    let max_wait = Duration::from_millis(100);
+    let remaining_at_boundary = Duration::from_millis(2);
+    for remaining in [Duration::from_secs(4), remaining_at_boundary] {
+        let (harness, barrier, mut sign) = external_winner_at_consensus().await;
+        let next_slot = harness
+            .slot_clock
+            .start_of(Slot::new(TEST_SLOT + 1))
+            .unwrap();
+        harness.slot_clock.set_current_time(next_slot - remaining);
+        let _held = harness.validator_store.database.connection().unwrap();
+        barrier.wait().await;
+
+        let start = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut sign).is_pending());
+        let result = tokio::time::timeout(Duration::from_secs(1), sign)
+            .await
+            .expect("decided lookup must give up on a permanently busy connection");
+        assert!(matches!(
+            result,
+            Err(Error::SpecificError(SpecificError::BidFeeRecipient(
+                BidFeeRecipientError::Unavailable
+            )))
+        ));
+        assert!(
+            start.elapsed() <= remaining.min(max_wait),
+            "spent {:?} with {remaining:?} remaining",
+            start.elapsed()
+        );
+        assert!(harness.captured_calls.lock().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_winner_after_slot_end_can_only_use_an_immediate_fee_read() {
+    for busy in [false, true] {
+        let (harness, barrier, sign) = external_winner_at_consensus().await;
+        let next_slot = harness
+            .slot_clock
+            .start_of(Slot::new(TEST_SLOT + 1))
+            .unwrap();
+        harness
+            .slot_clock
+            .set_current_time(next_slot + Duration::from_millis(1));
+        let _held = busy.then(|| harness.validator_store.database.connection().unwrap());
+        barrier.wait().await;
+        let start = tokio::time::Instant::now();
+        let result = sign.await;
+
+        if busy {
+            assert!(matches!(
+                result,
+                Err(Error::SpecificError(SpecificError::BidFeeRecipient(
+                    BidFeeRecipientError::Unavailable
+                )))
+            ));
+            assert!(harness.captured_calls.lock().is_empty());
+        } else {
+            result.expect("an immediately available fee read preserves ordinary late signing");
+            assert_eq!(harness.captured_calls.lock().len(), 1);
+        }
+        assert!(start.elapsed().is_zero());
+    }
 }
 
 #[tokio::test]

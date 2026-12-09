@@ -195,6 +195,10 @@ const SYNC_COMMITTEE_CONTRIBUTION_LOG_NAME: &str = "sync committee contribution"
 /// to be reconstructed.
 const PROPOSER_PREFERENCES_COLLECTION_TIMEOUT_SLOTS: u32 = 2;
 
+/// A busy fee-history writer should not cost a matching block its signing share. Keep the
+/// read wait short to leave time for collection and publication within the proposal slot.
+const DECIDED_BID_FEE_READ_WAIT: Duration = Duration::from_millis(100);
+
 /// Upper bound, in slots, on how long `sign_request_auth_v1` waits when the proposal slot is in
 /// the future. Matches [`PROPOSER_PREFERENCES_COLLECTION_TIMEOUT_SLOTS`] and its rationale: the
 /// Lighthouse builder-preferences service awaits each proposer sequentially in a per-slot loop,
@@ -620,6 +624,27 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         }
     }
 
+    async fn decided_fee_recipient(&self, owner: Address, slot: Slot) -> Option<Address> {
+        let cutoff = self.proposer_preference_fee_cutoff(slot.epoch(E::slots_per_epoch()))?;
+        // If the clock cannot supply a remaining slot budget, still permit an immediate read.
+        let now = Instant::now();
+        let slot_end = self
+            .get_instant_in_slot(slot, self.spec.get_slot_duration())
+            .unwrap_or(now);
+        let deadline = slot_end.min(now + DECIDED_BID_FEE_READ_WAIT);
+        match self
+            .database
+            .fee_recipient_at_until(owner, cutoff, deadline)
+            .await
+        {
+            Ok(fee_recipient) => fee_recipient,
+            Err(error) => {
+                warn!(%owner, cutoff, %error, "Could not read decided bid fee recipient");
+                None
+            }
+        }
+    }
+
     fn get_validator_and_cluster(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -1029,15 +1054,11 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             validator_sync_committee_indices: Default::default(),
         };
 
-        let expected_fee_recipient =
-            || self.proposer_preference_fee_recipient(cluster.owner, block.epoch());
         let proposal_bytes = if let BeaconBlockRef::Gloas(gloas) = block {
             let bid = &gloas.body.signed_execution_payload_bid.message;
-            validate_bid_fee_recipient(
-                bid.builder_index,
-                bid.fee_recipient,
-                expected_fee_recipient,
-            )
+            validate_bid_fee_recipient(bid.builder_index, bid.fee_recipient, || {
+                self.proposer_preference_fee_recipient(cluster.owner, block.epoch())
+            })
             .map_err(SpecificError::BidFeeRecipient)?;
             let payload_root = match local_payload_root {
                 Some(root) => root,
@@ -1106,12 +1127,14 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             && let Ok(bid) = decided_block.body().signed_execution_payload_bid()
         {
             // Coverage may have changed during QBFT, and the winning bid can differ from ours.
-            validate_bid_fee_recipient(
-                bid.message().builder_index(),
-                bid.message().fee_recipient(),
-                expected_fee_recipient,
-            )
-            .map_err(SpecificError::BidFeeRecipient)?;
+            let builder_index = bid.message().builder_index();
+            if builder_index != BUILDER_INDEX_SELF_BUILD {
+                let expected = self.decided_fee_recipient(cluster.owner, slot).await;
+                validate_bid_fee_recipient(builder_index, bid.message().fee_recipient(), || {
+                    expected
+                })
+                .map_err(SpecificError::BidFeeRecipient)?;
+            }
             let decided_root = decided_block.canonical_root();
             let context = DecidedBlockContext {
                 payload_root,
@@ -1120,7 +1143,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
                 // enforced by process_execution_payload_bid, but the block is the source).
                 parent_block_root: decided_block.parent_root(),
                 execution_requests_root: bid.message().execution_requests_root(),
-                builder_index: bid.message().builder_index(),
+                builder_index,
                 block_hash: bid.message().block_hash(),
                 built_locally: block.tree_hash_root() == decided_root,
             };

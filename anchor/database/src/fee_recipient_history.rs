@@ -1,6 +1,7 @@
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use tokio::time::{Instant, sleep_until};
 use types::Address;
 
 use crate::{DatabaseError, NetworkDatabase};
@@ -111,6 +112,43 @@ impl NetworkDatabase {
         let Some(conn) = self.conn_pool.try_get() else {
             return Ok(None);
         };
+        self.read_fee_recipient_at(&conn, owner, cutoff)
+    }
+
+    /// Give a decided block signer a bounded chance to acquire the single network DB connection.
+    /// Only a busy connection is retried. Missing coverage or an unverified checkpoint defers
+    /// signing.
+    pub async fn fee_recipient_at_until(
+        &self,
+        owner: Address,
+        cutoff: u64,
+        deadline: Instant,
+    ) -> Result<Option<Address>, DatabaseError> {
+        loop {
+            if let Some(conn) = self.conn_pool.try_get() {
+                return self.read_fee_recipient_at(&conn, owner, cutoff);
+            }
+            let now = Instant::now();
+            if !self
+                .fee_recipient_checkpoint_verified
+                .load(Ordering::Acquire)
+                || now >= deadline
+            {
+                return Ok(None);
+            }
+            sleep_until(deadline.min(now + Duration::from_millis(5))).await;
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn read_fee_recipient_at(
+        &self,
+        conn: &Connection,
+        owner: Address,
+        cutoff: u64,
+    ) -> Result<Option<Address>, DatabaseError> {
         if !self
             .fee_recipient_checkpoint_verified
             .load(Ordering::Acquire)
