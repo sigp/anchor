@@ -183,6 +183,12 @@ pub enum ValidationFailure {
     SignersAndSignaturesWithDifferentLength,
     PartialSigOneSigner,
     PrepareOrCommitWithFullData,
+    /// Ignore until the spec adopts the role limits and all implementations enforce them.
+    FullDataTooBigForRole {
+        role: Role,
+        got: usize,
+        max: usize,
+    },
     FullDataNotInConsensusMessage,
     TooManyValidatorIndexOccurrences {
         validator_index: ValidatorIndex,
@@ -278,6 +284,7 @@ impl From<&ValidationFailure> for MessageAcceptance {
             | ValidationFailure::PubSubDataTooBig(_)
             | ValidationFailure::IncorrectTopic
             | ValidationFailure::NonExistentCommitteeID
+            | ValidationFailure::FullDataTooBigForRole { .. }
             | ValidationFailure::MsgIDPadding
             | ValidationFailure::RoundTooHigh
             | ValidationFailure::RoundOverflow
