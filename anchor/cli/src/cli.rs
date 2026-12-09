@@ -469,13 +469,14 @@ pub struct PayloadBuildingOptions {
     #[clap(
         long,
         value_name = "INTEGER",
-        default_value_t = 36_000_000,
-        help = "The gas limit to be used in all builder proposals for all validators managed. \
-                Note this will not necessarily be used if the gas limit \
-                set here moves too far from the previous block's gas limit.",
+        help = "Target gas limit for all validators managed by this operator. Before Gloas, \
+                validator registrations default to 36000000. For Gloas proposer preferences, \
+                omission or zero uses the SSV network's schedule for the proposal epoch, \
+                with 36000000 as the fallback. An explicit positive value overrides the schedule \
+                and must match the committee's target for threshold signing.",
         display_order = 0
     )]
-    pub gas_limit: u64,
+    pub gas_limit: Option<u64>,
 
     #[clap(
         long,
@@ -689,4 +690,21 @@ pub struct Node {
 
     #[clap(flatten)]
     pub logging_flags: FileLoggingFlags,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gas_limit_distinguishes_omission_from_explicit_values() {
+        for (args, expected) in [
+            (vec!["anchor"], None),
+            (vec!["anchor", "--gas-limit", "36000000"], Some(36_000_000)),
+            (vec!["anchor", "--gas-limit", "0"], Some(0)),
+        ] {
+            let options = PayloadBuildingOptions::try_parse_from(args).unwrap();
+            assert_eq!(options.gas_limit, expected);
+        }
+    }
 }

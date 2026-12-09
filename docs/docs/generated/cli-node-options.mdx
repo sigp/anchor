@@ -280,12 +280,12 @@ Payload Building Options:
                Disable the latency measurement service.
 
          --gas-limit <INTEGER>
-               The gas limit to be used in all builder proposals for all
-               validators managed. Note this will not necessarily be used if
-               the gas limit set here moves too far from the previous block's
-               gas limit.
-               
-               [default: 36000000]
+               Target gas limit for all validators managed by this operator.
+               Before Gloas, validator registrations default to 36000000. For
+               Gloas proposer preferences, omission or zero uses the SSV
+               network's schedule for the proposal epoch, with 36000000 as the
+               fallback. An explicit positive value overrides the schedule and
+               must match the committee's target for threshold signing.
 
          --legacy-proposer-round-timeout
                Restore the pre-SIP-102 2s proposer QBFT round timeout instead

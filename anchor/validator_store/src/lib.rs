@@ -71,14 +71,14 @@ use tree_hash::TreeHash;
 use types::{
     AbstractExecPayload, Address, AggregateAndProof, BeaconBlock, BeaconBlockRef, BlindedPayload,
     ChainSpec, Checkpoint, ContributionAndProof, Domain, Epoch, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadEnvelope, ForkName, FullPayload, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessage, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedBeaconBlock, SignedBlindedBeaconBlock, SignedContributionAndProof,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot,
-    SignedValidatorRegistrationData, SignedVoluntaryExit, SigningData, SingleAttestation, Slot,
-    SlotData, SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
-    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VoluntaryExit,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelope, ForkName, FullPayload, GasLimitSchedule, Graffiti, Hash256,
+    PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences, SelectionProof,
+    SignedAggregateAndProof, SignedBeaconBlock, SignedBlindedBeaconBlock,
+    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit, SigningData,
+    SingleAttestation, Slot, SlotData, SyncAggregatorSelectionData, SyncCommitteeContribution,
+    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    VoluntaryExit, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 use validator_metrics::IntCounterVec;
 use validator_store::{
@@ -182,6 +182,8 @@ impl DecidedBlockContext {
 
 const MAX_VALIDATORS_PER_OPERATOR: NonZeroUsize =
     NonZeroUsize::new(3000).expect("3000 is non-zero");
+
+const DEFAULT_GAS_LIMIT: u64 = 36_000_000;
 
 const RANDAO_REVEAL_LOG_NAME: &str = "RANDAO reveal";
 const BLOCK_LOG_NAME: &str = "block";
@@ -373,7 +375,8 @@ pub struct AnchorValidatorStore<
     voting_assignments_tx: watch::Sender<Option<Arc<VotingAssignments>>>,
     /// Watch channel for `AggregationAssignments` (cached at the aggregation deadline)
     aggregation_assignments_tx: watch::Sender<Option<Arc<AggregationAssignments<E>>>>,
-    gas_limit: u64,
+    gas_limit_override: Option<u64>,
+    gas_limit_schedule: GasLimitSchedule,
     // MEV configuration is applied at the operator level and applies to all validators this
     // operator controls
     builder_boost_factor: Option<u64>,
@@ -560,7 +563,8 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         genesis_validators_root: Hash256,
         private_key: Option<Rsa<Private>>,
         fork_schedule: Arc<ForkSchedule>,
-        gas_limit: u64,
+        gas_limit_override: Option<u64>,
+        gas_limit_schedule: GasLimitSchedule,
         builder_boost_factor: Option<u64>,
         prefer_builder_proposals: bool,
         proposer_delays: ProposerDelays,
@@ -586,7 +590,8 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             voting_context_tx: watch::channel(None).0,
             voting_assignments_tx: watch::channel(None).0,
             aggregation_assignments_tx: watch::channel(None).0,
-            gas_limit,
+            gas_limit_override,
+            gas_limit_schedule,
             builder_boost_factor,
             prefer_builder_proposals,
             proposer_delays,
@@ -596,6 +601,34 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             task_executor,
             aggregator_post_consensus: Mutex::new(HashSet::new()),
         })
+    }
+
+    fn proposer_preference_gas_limit(&self, epoch: Epoch) -> u64 {
+        self.gas_limit_override
+            .filter(|&limit| limit != 0)
+            .or_else(|| self.gas_limit_schedule.gas_limit_for_epoch(epoch))
+            .unwrap_or(DEFAULT_GAS_LIMIT)
+    }
+
+    /// Report the effective preference target for the first relevant proposal epoch at startup.
+    pub fn log_proposer_preference_gas_limit(&self, proposal_epoch: Epoch) {
+        let scheduled_gas_limit = self.gas_limit_schedule.gas_limit_for_epoch(proposal_epoch);
+        let source = if self.gas_limit_override.is_some_and(|limit| limit != 0) {
+            "operator_override"
+        } else if scheduled_gas_limit.is_some() {
+            "ssv_schedule"
+        } else {
+            "fallback"
+        };
+        info!(
+            %proposal_epoch,
+            target_gas_limit = self.proposer_preference_gas_limit(proposal_epoch),
+            source,
+            configured_gas_limit = self.gas_limit_override,
+            scheduled_gas_limit,
+            schedule_entries = self.gas_limit_schedule.as_vec().len(),
+            "Proposer preference gas limit"
+        );
     }
 
     fn proposer_preference_fee_cutoff(&self, epoch: Epoch) -> Option<u64> {
@@ -4202,20 +4235,25 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
         Some(ProposalData {
             validator_index,
             fee_recipient,
-            gas_limit: self.gas_limit,
+            gas_limit: self.gas_limit_override.unwrap_or(DEFAULT_GAS_LIMIT),
             builder_proposals: true,
         })
     }
 
-    /// Used only by the Lighthouse proposer-preferences service. Missing coverage defers this
+    /// Used by the Lighthouse proposer-preferences service. Missing coverage defers this
     /// preference to a later poll without changing proposer preparation or request auth.
+    /// The proposal epoch keeps gas selection stable across lookahead and re-emission (SIP-94 §5).
     fn proposal_data_at_epoch(
         &self,
         pubkey: &PublicKeyBytes,
         epoch: Epoch,
     ) -> Option<ProposalData> {
+        let gas_limit = self.proposer_preference_gas_limit(epoch);
         if !self.spec.fork_name_at_epoch(epoch).gloas_enabled() {
-            return self.proposal_data(pubkey);
+            return Some(ProposalData {
+                gas_limit,
+                ..self.proposal_data(pubkey)?
+            });
         }
         let (owner, validator_index) = {
             let state = self.database.state();
@@ -4227,7 +4265,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
         Some(ProposalData {
             validator_index,
             fee_recipient: Some(fee_recipient),
-            gas_limit: self.gas_limit,
+            gas_limit,
             builder_proposals: true,
         })
     }

@@ -43,9 +43,10 @@ use tokio::{
     time::Instant,
 };
 use types::{
-    Attestation, AttestationBase, AttestationData, ChainSpec, Checkpoint, Epoch, EthSpec, Graffiti,
-    Hash256, MainnetEthSpec, SelectionProof, SignedAggregateAndProof, SignedContributionAndProof,
-    SingleAttestation, Slot, SyncCommitteeContribution, SyncSelectionProof, SyncSubnetId,
+    Attestation, AttestationBase, AttestationData, ChainSpec, Checkpoint, Epoch, EthSpec,
+    GasLimitSchedule, Graffiti, Hash256, MainnetEthSpec, SelectionProof, SignedAggregateAndProof,
+    SignedContributionAndProof, SingleAttestation, Slot, SyncCommitteeContribution,
+    SyncSelectionProof, SyncSubnetId,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, SyncMessageToSign, ValidatorStore,
@@ -499,6 +500,8 @@ pub(super) struct HarnessOptions {
     pub(super) proposer_delays: ProposerDelays,
     /// Proposer QBFT quick-round timeout wired into the store. Defaults to the SIP-102 value.
     pub(super) proposer_round_timeout: Duration,
+    pub(super) gas_limit_override: Option<u64>,
+    pub(super) gas_limit_schedule: GasLimitSchedule,
 }
 
 impl Default for HarnessOptions {
@@ -516,6 +519,8 @@ impl Default for HarnessOptions {
             active_fork: Fork::Boole,
             proposer_delays: ProposerDelays::default(),
             proposer_round_timeout: PROPOSER_ROUND_TIMEOUT,
+            gas_limit_override: Some(30_000_000),
+            gas_limit_schedule: GasLimitSchedule::default(),
         }
     }
 }
@@ -765,7 +770,8 @@ impl ValidatorStoreTestHarness {
             genesis_validators_root,
             None, // impostor mode: no RSA decryption needed
             fork_schedule,
-            30_000_000,
+            options.gas_limit_override,
+            options.gas_limit_schedule,
             None,
             false,
             options.proposer_delays,
