@@ -16,7 +16,11 @@
 //! (see `signature_collector::SignatureCollectorManager::create_message`), and that verbatim copy
 //! is covered by signature_collector's own tests; asserting `metadata.slot` therefore pins the
 //! input to that copy.
-use std::{sync::LazyLock, task::Poll, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    task::Poll,
+    time::Duration,
+};
 
 use builder_types::{RequestAuth, RequestAuthData};
 use database::{
@@ -26,8 +30,8 @@ use signature_collector::{CollectionError, SignatureRequester};
 use slot_clock::SlotClock;
 use ssv_types::{OperatorId, msgid::Role, partial_sig::PartialSignatureKind};
 use types::{
-    Address, ChainSpec, Domain, Epoch, EthSpec, Hash256, MainnetEthSpec, ProposerPreferences,
-    SignedRoot, Slot,
+    Address, ChainSpec, Domain, Epoch, EthSpec, GasLimitSchedule, GasLimitScheduleEntry, Hash256,
+    MainnetEthSpec, ProposerPreferences, SignedRoot, Slot,
 };
 use validator_store::ValidatorStore;
 
@@ -335,6 +339,185 @@ fn expected_signing_root(
         genesis_validators_root,
     );
     preferences.signing_root(domain)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_preferences_gas_schedule_uses_proposal_epoch_across_gloas() {
+    let first_gloas_epoch = Epoch::new(4);
+    let slots_per_epoch = MainnetEthSpec::slots_per_epoch();
+    let fork_slot = first_gloas_epoch.start_slot(slots_per_epoch);
+    let proposal_slot = fork_slot + 2;
+    let mut spec = gloas_at_epoch_spec(first_gloas_epoch);
+    let spec_mut = Arc::get_mut(&mut spec).unwrap();
+    spec_mut.fulu_fork_epoch = Some(first_gloas_epoch - 1);
+    spec_mut.gas_limit_schedule = GasLimitSchedule::new(vec![GasLimitScheduleEntry {
+        epoch: first_gloas_epoch,
+        gas_limit: 80_000_000,
+    }]);
+    let committee = create_committee_setup(&test_operator_ids(), 1, STARTING_VALIDATOR_INDEX);
+    let pubkey = committee.validators[0].public_key;
+    let harness = ValidatorStoreTestHarness::new_with_options(
+        vec![committee],
+        OperatorId(1),
+        HarnessOptions {
+            spec,
+            gas_limit_override: None,
+            gas_limit_schedule: GasLimitSchedule::new(vec![
+                GasLimitScheduleEntry {
+                    epoch: first_gloas_epoch - 1,
+                    gas_limit: 42_000_000,
+                },
+                GasLimitScheduleEntry {
+                    epoch: first_gloas_epoch,
+                    gas_limit: 200_000_000,
+                },
+            ]),
+            ..Default::default()
+        },
+    );
+    let store = &harness.validator_store;
+    assert_eq!(
+        store
+            .proposal_data_at_epoch(&pubkey, first_gloas_epoch - 1)
+            .unwrap()
+            .gas_limit,
+        42_000_000
+    );
+
+    let (_, cluster) = store.get_validator_and_cluster(pubkey).unwrap();
+    let cutoff_slot = first_gloas_epoch
+        .saturating_sub(harness.spec.min_seed_lookahead)
+        .start_slot(slots_per_epoch);
+    let cutoff_time = harness.slot_clock.start_of(cutoff_slot).unwrap().as_secs();
+    let cutoff = fee_checkpoint(1, cutoff_time);
+    let covered = fee_checkpoint(2, cutoff_time + 12);
+    let later = fee_checkpoint(3, cutoff_time + 24);
+    let cutoff_fee = Address::repeat_byte(0x42);
+    let later_fee = Address::repeat_byte(0x43);
+    let change = |block: FeeRecipientCheckpoint, recipient| FeeRecipientChange {
+        block_number: block.block_number,
+        block_timestamp: block.block_timestamp,
+        log_index: 0,
+        owner: cluster.owner,
+        recipient,
+    };
+
+    store
+        .database
+        .commit_fee_recipient_range(None, cutoff, &[change(cutoff, cutoff_fee)])
+        .unwrap();
+    assert!(
+        store
+            .proposal_data_at_epoch(&pubkey, first_gloas_epoch)
+            .is_none()
+    );
+    store
+        .database
+        .commit_fee_recipient_range(Some(cutoff), covered, &[])
+        .unwrap();
+
+    for (send_slot, dependent_root) in [(fork_slot - 1, 7), (fork_slot, 8)] {
+        harness.slot_clock.set_slot(send_slot.as_u64());
+        if send_slot == fork_slot {
+            store
+                .database
+                .commit_fee_recipient_range(Some(covered), later, &[change(later, later_fee)])
+                .unwrap();
+        }
+        let proposal_data = store
+            .proposal_data_at_epoch(&pubkey, proposal_slot.epoch(slots_per_epoch))
+            .unwrap();
+        let preferences = ProposerPreferences {
+            dependent_root: Hash256::repeat_byte(dependent_root),
+            proposal_slot,
+            validator_index: proposal_data.validator_index.unwrap(),
+            fee_recipient: proposal_data.fee_recipient.unwrap(),
+            target_gas_limit: proposal_data.gas_limit,
+        };
+        let signed = store
+            .sign_proposer_preferences(pubkey, preferences)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                signed.message.fee_recipient,
+                signed.message.target_gas_limit
+            ),
+            (cutoff_fee, 200_000_000)
+        );
+        assert_eq!(
+            harness.captured_calls.lock().last().unwrap().signing_root,
+            expected_signing_root(
+                &signed.message,
+                &harness.spec,
+                harness.genesis_validators_root,
+                first_gloas_epoch,
+            )
+        );
+    }
+    let calls = harness.captured_calls.lock();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].signing_root, calls[1].signing_root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_preferences_gas_override_preserves_legacy_proposal_data() {
+    let epoch = Epoch::new(0);
+    let scheduled = 200_000_000;
+    let mut spec = gloas_at_genesis_spec();
+    Arc::get_mut(&mut spec).unwrap().gas_limit_schedule =
+        GasLimitSchedule::new(vec![GasLimitScheduleEntry {
+            epoch,
+            gas_limit: 80_000_000,
+        }]);
+    for (gas_limit_override, has_schedule, expected_legacy, expected_preference) in [
+        (None, false, 36_000_000, 36_000_000),
+        (None, true, 36_000_000, scheduled),
+        (Some(0), true, 0, scheduled),
+        (Some(36_000_000), true, 36_000_000, 36_000_000),
+        (Some(300_000_000), true, 300_000_000, 300_000_000),
+    ] {
+        let schedule = if has_schedule {
+            GasLimitSchedule::new(vec![GasLimitScheduleEntry {
+                epoch,
+                gas_limit: scheduled,
+            }])
+        } else {
+            GasLimitSchedule::default()
+        };
+        let committee = create_committee_setup(&test_operator_ids(), 1, STARTING_VALIDATOR_INDEX);
+        let pubkey = committee.validators[0].public_key;
+        let harness = ValidatorStoreTestHarness::new_with_options(
+            vec![committee],
+            OperatorId(1),
+            HarnessOptions {
+                spec: Arc::clone(&spec),
+                gas_limit_override,
+                gas_limit_schedule: schedule,
+                ..Default::default()
+            },
+        );
+        let store = &harness.validator_store;
+        store
+            .database
+            .commit_fee_recipient_range(None, fee_checkpoint(1, 12), &[])
+            .unwrap();
+
+        assert_eq!(
+            store.proposal_data(&pubkey).unwrap().gas_limit,
+            expected_legacy,
+            "override {gas_limit_override:?}"
+        );
+        assert_eq!(
+            store
+                .proposal_data_at_epoch(&pubkey, epoch)
+                .unwrap()
+                .gas_limit,
+            expected_preference,
+            "override {gas_limit_override:?}"
+        );
+    }
 }
 
 // ==================== Success / signing-root tests ====================
