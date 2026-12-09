@@ -51,6 +51,11 @@ pub trait QbftData: Debug + Clone + Encode + Decode {
 
 pub trait QbftDataValidator<D: QbftData>: Send + Sync {
     fn validate(&self, value: &D, start_value: &D) -> bool;
+
+    /// Recheck time-dependent eligibility before a later-round leader broadcasts its own seed.
+    fn can_repropose_start_value(&self, _start_value: &D) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -350,6 +355,25 @@ pub struct ProposerConsensusDataValidator<E: EthSpec> {
 }
 
 impl<E: EthSpec> QbftDataValidator<ProposerConsensusData> for ProposerConsensusDataValidator<E> {
+    fn can_repropose_start_value(&self, start_value: &ProposerConsensusData) -> bool {
+        if start_value.duty.r#type != BEACON_ROLE_PROPOSER
+            || ForkName::from(start_value.version) != ForkName::Gloas
+        {
+            return true;
+        }
+        start_value
+            .decode_gloas_proposal::<E>()
+            .is_ok_and(|proposal| {
+                let bid = &proposal.block.body.signed_execution_payload_bid.message;
+                validate_bid_fee_recipient(
+                    bid.builder_index,
+                    bid.fee_recipient,
+                    &self.fee_recipient,
+                )
+                .is_ok()
+            })
+    }
+
     fn validate(&self, value: &ProposerConsensusData, our_value: &ProposerConsensusData) -> bool {
         match self.do_validation(value, our_value) {
             Ok(_) => true,
@@ -4326,6 +4350,26 @@ mod tests {
             version: DataVersion::from(fork),
             data_ssz: VariableList::new(data_ssz).expect("aggregate bytes should fit in DataSSZ"),
         }
+    }
+
+    #[test]
+    fn repropose_start_value_skips_fee_lookup_for_deneb_and_gloas_aggregate() {
+        let spec = gloas_scheduled_spec();
+        let deneb = proposer_consensus_data(
+            deneb_era_slot(),
+            ForkName::Deneb,
+            deneb_block_contents_bytes(&spec, deneb_era_slot()),
+        );
+        let aggregate = aggregator_consensus_data(
+            gloas_era_slot(),
+            ForkName::Gloas,
+            gloas_shape_aggregate_and_proof().as_ssz_bytes(),
+        );
+        let (_dir, mut validator) = test_block_proposal_validator(Arc::new(spec), true);
+        validator.fee_recipient =
+            Box::new(|| panic!("these duties do not pay a Gloas builder bid"));
+        assert!(validator.can_repropose_start_value(&deneb));
+        assert!(validator.can_repropose_start_value(&aggregate));
     }
 
     #[test]

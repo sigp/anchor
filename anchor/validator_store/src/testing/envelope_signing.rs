@@ -11,7 +11,7 @@ use ssv_types::{
     OperatorId,
     consensus::{
         BEACON_ROLE_PROPOSER, BidFeeRecipientError, DataVersion, GloasProposalData,
-        ProposerConsensusData, ValidatorDuty,
+        ProposerConsensusData, QbftDataValidator, ValidatorDuty,
     },
     msgid::Role,
     partial_sig::PartialSignatureKind,
@@ -614,6 +614,8 @@ async fn peer_bid_checks_candidate_builder_and_current_coverage_at_epoch_cutoff(
     let validator = store.create_proposer_consensus_data_validator(pubkey, owner, slot);
     let valid = |value, local| validator.do_validation(value, local).is_ok();
 
+    assert!(!validator.can_repropose_start_value(&matching));
+    assert!(validator.can_repropose_start_value(&self_build));
     assert!(!valid(&matching, &self_build));
     assert!(valid(&self_build, &matching));
     // At the last slot of epoch 2 the preference still uses epoch 1's start as its cutoff.
@@ -635,15 +637,20 @@ async fn peer_bid_checks_candidate_builder_and_current_coverage_at_epoch_cutoff(
         .database
         .commit_fee_recipient_range(None, fee_checkpoint(2, cutoff + 1), &changes)
         .unwrap();
+    assert!(validator.can_repropose_start_value(&matching));
     assert!(valid(&matching, &self_build));
     assert!(valid(&execution_only, &self_build));
     assert!(!valid(&mismatch, &self_build));
     assert!(!valid(&mismatch_execution_only, &self_build));
+    assert!(!validator.can_repropose_start_value(&mismatch_execution_only));
 
     store.database.set_fee_recipient_checkpoint_verified(false);
+    assert!(!validator.can_repropose_start_value(&matching));
+    assert!(validator.can_repropose_start_value(&self_build));
     assert!(!valid(&matching, &self_build));
     assert!(valid(&self_build, &matching));
     store.database.set_fee_recipient_checkpoint_verified(true);
+    assert!(validator.can_repropose_start_value(&matching));
     assert!(valid(&matching, &self_build));
 }
 
