@@ -1572,6 +1572,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_oversized_commit_checks_quorum_before_full_data_limit() {
+        let committee = create_committee_info(FOUR_NODE_COMMITTEE);
+        let full_data = vec![0xAB; COMMITTEE_FULL_DATA_LIMIT + 1];
+        let mut commit = QbftMessageBuilder::new(Role::Committee, QbftMessageType::Commit).build();
+        commit.root = Hash256::from(hash_data(&full_data));
+
+        for (signer_count, expected_failure, expected_verdict) in [
+            (
+                2,
+                ValidationFailure::DecidedNotEnoughSigners { got: 2, want: 3 },
+                MessageAcceptance::Reject,
+            ),
+            (
+                3,
+                ValidationFailure::FullDataTooBigForRole {
+                    role: Role::Committee,
+                    got: full_data.len(),
+                    max: COMMITTEE_FULL_DATA_LIMIT,
+                },
+                MessageAcceptance::Ignore,
+            ),
+        ] {
+            let signers = committee
+                .committee_members
+                .iter()
+                .take(signer_count)
+                .copied()
+                .collect();
+            let signed_msg =
+                create_signed_consensus_message(commit.clone(), signers, full_data.clone(), vec![]);
+
+            let failure = validate_consensus_message_semantics(
+                &signed_msg,
+                &commit,
+                &committee,
+                &HashMap::new(),
+            )
+            .expect_err("an oversized committee commit must fail");
+
+            assert_eq!(failure, expected_failure, "{signer_count} signers");
+            assert_eq!(
+                MessageAcceptance::from(&failure),
+                expected_verdict,
+                "{signer_count} signers"
+            );
+        }
+    }
+
     /// Single-signer Prepare and Commit carrying full data keep their Reject verdict, even when
     /// the payload also exceeds the role limit.
     #[test]
