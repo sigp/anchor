@@ -422,10 +422,17 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
                 // The duty validator signs the aggregate, but the beacon chain verifies the
                 // signature against the validator named by the inner aggregator index.
                 let duty_index = u64::from(our_value.duty.validator_index);
-                if expected >= ForkName::Gloas && aggregate.aggregator_index() != duty_index {
+                if aggregate.aggregator_index() != duty_index {
                     return Err(DataValidationError::AggregatorIndexMismatch {
                         expected: duty_index,
                         got: aggregate.aggregator_index(),
+                    });
+                }
+                let attestation_slot = aggregate.aggregate().data().slot;
+                if attestation_slot != our_value.duty.slot {
+                    return Err(DataValidationError::SlotMismatch {
+                        expected: our_value.duty.slot,
+                        got: attestation_slot,
                     });
                 }
             }
@@ -4305,16 +4312,67 @@ mod tests {
         }
     }
 
+    /// Duty validator index of [`matching_aggregator_consensus_data`]: nonzero, so a matching
+    /// inner aggregator index cannot pass by coinciding with a default.
+    const AGGREGATOR_DUTY_INDEX: usize = 41;
+
+    /// Encodes the native aggregate fixture in the wire shape of the fork `spec` schedules at
+    /// `duty_slot` (trusted, unlike the leader-supplied label), carrying `aggregator_index` and
+    /// an attestation at `attestation_slot`.
+    fn scheduled_aggregate_bytes(
+        spec: &ChainSpec,
+        duty_slot: Slot,
+        aggregator_index: u64,
+        attestation_slot: Slot,
+    ) -> Vec<u8> {
+        match spec.fork_name_at_slot::<MainnetEthSpec>(duty_slot) {
+            fork if BASE_SHAPE_FORKS.contains(&fork) => {
+                let mut aggregate = base_shape_aggregate_and_proof();
+                aggregate.aggregator_index = aggregator_index;
+                aggregate.aggregate.data.slot = attestation_slot;
+                aggregate.as_ssz_bytes()
+            }
+            fork if ELECTRA_SHAPE_FORKS.contains(&fork) => {
+                let mut aggregate = electra_shape_aggregate_and_proof();
+                aggregate.aggregator_index = aggregator_index;
+                aggregate.aggregate.data.slot = attestation_slot;
+                aggregate.as_ssz_bytes()
+            }
+            ForkName::Gloas => {
+                let mut aggregate = gloas_shape_aggregate_and_proof();
+                aggregate.aggregator_index = aggregator_index;
+                aggregate.aggregate.data.slot = attestation_slot;
+                aggregate.as_ssz_bytes()
+            }
+            fork => panic!("no aggregate fixture shape for {fork}"),
+        }
+    }
+
+    /// Builds an aggregator-duty value at `slot` labelled `label` for validator
+    /// [`AGGREGATOR_DUTY_INDEX`], carrying the scheduled-shape aggregate whose inner aggregator
+    /// index and attestation slot match that duty.
+    fn matching_aggregator_consensus_data(
+        spec: &ChainSpec,
+        slot: Slot,
+        label: ForkName,
+    ) -> ProposerConsensusData {
+        let duty_index = ValidatorIndex(AGGREGATOR_DUTY_INDEX);
+        let bytes = scheduled_aggregate_bytes(spec, slot, u64::from(duty_index), slot);
+        let mut value = aggregator_consensus_data(slot, label, bytes);
+        value.duty.validator_index = duty_index;
+        value
+    }
+
     #[test]
     /// Tests that at a Fulu slot the aggregator branch accepts a go-ssv style value labelled
     /// `Fulu` while our own candidate is labelled `Electra` (Anchor's label): both labels select
     /// the Electra shape, so the differing labels must not cause a rejection.
     fn do_validation_accepts_fulu_labelled_aggregate_against_electra_candidate() {
-        let bytes = electra_shape_aggregate_and_proof().as_ssz_bytes();
+        let spec = ChainSpec::mainnet();
         let our_value =
-            aggregator_consensus_data(fulu_era_slot(), ForkName::Electra, bytes.clone());
-        let value = aggregator_consensus_data(fulu_era_slot(), ForkName::Fulu, bytes);
-        let (_dir, validator) = test_block_proposal_validator(Arc::new(ChainSpec::mainnet()), true);
+            matching_aggregator_consensus_data(&spec, fulu_era_slot(), ForkName::Electra);
+        let value = matching_aggregator_consensus_data(&spec, fulu_era_slot(), ForkName::Fulu);
+        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
 
         let result = validator.do_validation(&value, &our_value);
 
@@ -4330,10 +4388,10 @@ mod tests {
     /// `Electra` while our own candidate is labelled `Fulu`: the reverse of the mixed-cluster
     /// case above.
     fn do_validation_accepts_electra_labelled_aggregate_against_fulu_candidate() {
-        let bytes = electra_shape_aggregate_and_proof().as_ssz_bytes();
-        let our_value = aggregator_consensus_data(fulu_era_slot(), ForkName::Fulu, bytes.clone());
-        let value = aggregator_consensus_data(fulu_era_slot(), ForkName::Electra, bytes);
-        let (_dir, validator) = test_block_proposal_validator(Arc::new(ChainSpec::mainnet()), true);
+        let spec = ChainSpec::mainnet();
+        let our_value = matching_aggregator_consensus_data(&spec, fulu_era_slot(), ForkName::Fulu);
+        let value = matching_aggregator_consensus_data(&spec, fulu_era_slot(), ForkName::Electra);
+        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
 
         let result = validator.do_validation(&value, &our_value);
 
@@ -4345,73 +4403,101 @@ mod tests {
     }
 
     #[test]
-    /// Tests that at a Gloas slot the aggregator branch rejects values labelled `Fulu` or
-    /// `Electra` even when our own candidate is labelled `Electra`: the scheduled fork, not our
-    /// label, is authoritative. The bytes decode under both the Electra and Gloas shapes
-    /// (EIP-7495), and the control shows the same bytes labelled `Gloas` are accepted, so the
+    /// Tests that the aggregator branch rejects a label from the wrong side of the Gloas boundary
+    /// in both directions (`Fulu` or `Electra` at the first Gloas slot, `Gloas` at the last Fulu
+    /// slot), even when our own candidate carries that label: the scheduled fork, not our label,
+    /// is authoritative. The bytes decode under both the Electra and Gloas shapes (EIP-7495) and
+    /// match our duty, and each control shows them accepted under the scheduled label, so the
     /// rejection can only come from the label.
-    fn do_validation_rejects_pre_gloas_labelled_aggregate_at_gloas_slot() {
-        let mut aggregate = gloas_shape_aggregate_and_proof();
-        aggregate.aggregator_index = 0; // Match the outer duty so only the fork label varies.
-        let bytes = aggregate.as_ssz_bytes();
-        let our_value =
-            aggregator_consensus_data(gloas_era_slot(), ForkName::Electra, bytes.clone());
-        let (_dir, validator) =
-            test_block_proposal_validator(Arc::new(gloas_scheduled_spec()), true);
+    fn do_validation_rejects_wrong_side_labelled_aggregate_at_gloas_boundary() {
+        let spec = Arc::new(gloas_scheduled_spec());
+        let (_dir, validator) = test_block_proposal_validator(spec.clone(), true);
+        let first_gloas_slot = gloas_era_slot();
+        let cases = [
+            (first_gloas_slot, ForkName::Gloas, ForkName::Fulu),
+            (first_gloas_slot, ForkName::Gloas, ForkName::Electra),
+            (first_gloas_slot - 1, ForkName::Fulu, ForkName::Gloas),
+        ];
 
-        let control = aggregator_consensus_data(gloas_era_slot(), ForkName::Gloas, bytes.clone());
-        let control_result = validator.do_validation(&control, &our_value);
-        assert!(
-            control_result.is_ok(),
-            "Gloas-labelled aggregate should validate at a Gloas slot, got {:?}",
-            control_result.err()
-        );
+        for (slot, scheduled, label) in cases {
+            let our_value = matching_aggregator_consensus_data(&spec, slot, label);
+            let control = matching_aggregator_consensus_data(&spec, slot, scheduled);
+            let control_result = validator.do_validation(&control, &our_value);
+            assert!(
+                control_result.is_ok(),
+                "{scheduled}-labelled aggregate should validate at slot {slot}, got {:?}",
+                control_result.err()
+            );
 
-        for label in [ForkName::Fulu, ForkName::Electra] {
-            let value = aggregator_consensus_data(gloas_era_slot(), label, bytes.clone());
+            let result = validator.do_validation(&our_value, &our_value);
 
-            let result = validator.do_validation(&value, &our_value);
-
-            assert_version_mismatch(result, ForkName::Gloas, label);
+            assert_version_mismatch(result, scheduled, label);
         }
     }
 
     #[test]
-    fn do_validation_checks_aggregator_index_from_first_gloas_slot() {
-        let (_dir, validator) =
-            test_block_proposal_validator(Arc::new(gloas_scheduled_spec()), true);
+    /// Tests that in every shape (Base at Deneb, Electra at the last Fulu slot, Gloas at the
+    /// first and a later slot) the aggregator branch binds the inner aggregator index and
+    /// attestation slot to our duty (go-ssv #3242): the matching control is accepted, and a
+    /// mismatched index or an earlier or later attestation slot alone is rejected with our duty
+    /// value as `expected`.
+    fn do_validation_binds_aggregate_index_and_slot_to_duty_in_every_shape() {
+        let spec = Arc::new(gloas_scheduled_spec());
+        let (_dir, validator) = test_block_proposal_validator(spec.clone(), true);
         let first_gloas_slot = gloas_era_slot();
+        let cases = [
+            (deneb_era_slot(), ForkName::Deneb),
+            (first_gloas_slot - 1, ForkName::Fulu),
+            (first_gloas_slot, ForkName::Gloas),
+            (first_gloas_slot + 1, ForkName::Gloas),
+        ];
 
-        // The last Fulu slot keeps its existing verdict even with different indices.
-        let mut fulu_aggregate = electra_shape_aggregate_and_proof();
-        fulu_aggregate.aggregator_index = 42;
-        let mut fulu_value = aggregator_consensus_data(
-            first_gloas_slot - 1,
-            ForkName::Fulu,
-            fulu_aggregate.as_ssz_bytes(),
-        );
-        fulu_value.duty.validator_index = ValidatorIndex(41);
-        validator.do_validation(&fulu_value, &fulu_value).unwrap();
+        for (slot, fork) in cases {
+            let our_value = matching_aggregator_consensus_data(&spec, slot, fork);
+            let duty_index = u64::from(our_value.duty.validator_index);
+            // Only the proposed aggregate changes; the outer duty stays equal to ours.
+            let with_aggregate = |aggregator_index: u64, attestation_slot: Slot| {
+                let bytes =
+                    scheduled_aggregate_bytes(&spec, slot, aggregator_index, attestation_slot);
+                ProposerConsensusData {
+                    data_ssz: VariableList::new(bytes).expect("aggregate bytes should fit"),
+                    ..our_value.clone()
+                }
+            };
 
-        for slot in [first_gloas_slot, first_gloas_slot + 1] {
-            let mut aggregate = gloas_shape_aggregate_and_proof();
-            aggregate.aggregator_index = 41;
-            let mut our_value =
-                aggregator_consensus_data(slot, ForkName::Gloas, aggregate.as_ssz_bytes());
-            our_value.duty.validator_index = ValidatorIndex(41);
-            validator.do_validation(&our_value, &our_value).unwrap();
+            let control = validator.do_validation(&our_value, &our_value);
+            assert!(
+                control.is_ok(),
+                "matching {fork} aggregate should validate at slot {slot}, got {:?}",
+                control.err()
+            );
 
-            // Only the proposed AggregateAndProof index changes.
-            aggregate.aggregator_index = 42;
-            let mut value = our_value.clone();
-            value.data_ssz = VariableList::new(aggregate.as_ssz_bytes()).unwrap();
-            assert!(matches!(
-                validator.do_validation(&value, &our_value),
-                Err(DataValidationError::AggregatorIndexMismatch {
-                    expected: 41,
-                    got: 42,
-                })
-            ));
+            let value = with_aggregate(duty_index + 1, slot);
+            let result = validator.do_validation(&value, &our_value);
+            assert!(
+                matches!(
+                    result,
+                    Err(DataValidationError::AggregatorIndexMismatch { expected, got })
+                        if expected == duty_index && got == duty_index + 1
+                ),
+                "expected AggregatorIndexMismatch for {fork} at slot {slot}, got {result:?}"
+            );
+
+            for attestation_slot in [slot - 1, slot + 1] {
+                let value = with_aggregate(duty_index, attestation_slot);
+
+                let result = validator.do_validation(&value, &our_value);
+
+                assert!(
+                    matches!(
+                        result,
+                        Err(DataValidationError::SlotMismatch { expected, got })
+                            if expected == slot && got == attestation_slot
+                    ),
+                    "expected SlotMismatch for {fork} attestation slot {attestation_slot} at \
+                     slot {slot}, got {result:?}"
+                );
+            }
         }
     }
 
