@@ -6,7 +6,7 @@ use openssl::{pkey::Public, rsa::Rsa};
 use slot_clock::SlotClock;
 use ssv_types::{
     CommitteeInfo, IndexSet, OperatorId, Round, Slot, VariableList,
-    consensus::{QbftMessage, QbftMessageType},
+    consensus::{GloasBeaconVote, MaxAggregatedAttestationBytes, QbftMessage, QbftMessageType},
     message::SignedSSVMessage,
     msgid::Role,
     quorum_size,
@@ -20,6 +20,11 @@ use crate::{
     hash_data, slot_start_time, validate_beacon_duty, validate_duty_count, validate_role_for_fork,
     validate_slot_time, verify_message_signatures,
 };
+
+// SSZ bytes outside `data_ssz` when `ProposerConsensusData` holds a duty with 13 sync indices.
+const MAX_PROPOSER_CONSENSUS_DATA_OVERHEAD: usize = 228;
+// Validator index, aggregate offset and selection proof.
+const AGGREGATE_AND_PROOF_OVERHEAD: usize = 8 + 4 + 96;
 
 pub(crate) fn validate_consensus_message(
     validation_context: ValidationContext<impl SlotClock>,
@@ -81,6 +86,16 @@ pub(crate) fn validate_consensus_message_semantics(
     let required_quorum = quorum_size(committee_info.committee_members.len());
     let msg_type = consensus_message.qbft_message_type;
 
+    let role = signed_ssv_message
+        .ssv_message()
+        .msg_id()
+        .role()
+        .ok_or(ValidationFailure::InvalidRole)?;
+    // Only roles that run QBFT may carry a consensus value.
+    let max_round = role
+        .max_round()
+        .ok_or(ValidationFailure::UnexpectedConsensusMessage)?;
+
     if signers > 1 {
         // Rule: Decided msg with different type than Commit
         if msg_type != QbftMessageType::Commit {
@@ -99,7 +114,8 @@ pub(crate) fn validate_consensus_message_semantics(
         }
     }
 
-    if !signed_ssv_message.full_data().is_empty() {
+    let full_data = signed_ssv_message.full_data();
+    if !full_data.is_empty() {
         // Rule: Prepare or commit messages must not have full data
         if msg_type == QbftMessageType::Prepare
             || (msg_type == QbftMessageType::Commit && signers == 1)
@@ -107,7 +123,32 @@ pub(crate) fn validate_consensus_message_semantics(
             return Err(ValidationFailure::PrepareOrCommitWithFullData);
         }
 
-        let hashed_full_data = hash_data(signed_ssv_message.full_data());
+        // go-ssv #3244 uses the largest consensus value for each role across forks.
+        // `Proposer` and `AggregatorCommittee` retain the `SignedSSVMessage` SSZ limit.
+        let role_limit = match role {
+            Role::Committee => Some(<GloasBeaconVote as ssz::Encode>::ssz_fixed_len()),
+            Role::Aggregator => Some(
+                MAX_PROPOSER_CONSENSUS_DATA_OVERHEAD
+                    + AGGREGATE_AND_PROOF_OVERHEAD
+                    + MaxAggregatedAttestationBytes::USIZE,
+            ),
+            // Each contribution has an SSZ offset, a selection proof and the contribution body.
+            Role::SyncCommittee => {
+                Some(MAX_PROPOSER_CONSENSUS_DATA_OVERHEAD + U13::USIZE * (4 + 96 + 160))
+            }
+            _ => None,
+        };
+        if let Some(max) = role_limit
+            && full_data.len() > max
+        {
+            return Err(ValidationFailure::FullDataTooBigForRole {
+                role,
+                got: full_data.len(),
+                max,
+            });
+        }
+
+        let hashed_full_data = hash_data(full_data);
         // Rule: Full data hash must match root
         if hashed_full_data != consensus_message.root {
             return Err(ValidationFailure::InvalidHash);
@@ -117,27 +158,6 @@ pub(crate) fn validate_consensus_message_semantics(
     if consensus_message.round == 0 {
         return Err(ValidationFailure::ZeroRound);
     }
-
-    // Rule: only roles that run a QBFT consensus round may carry a consensus
-    // message; validator-scoped non-QBFT roles must not.
-    if matches!(
-        signed_ssv_message.ssv_message().msg_id().role(),
-        Some(role) if !role.is_qbft_role()
-    ) {
-        return Err(ValidationFailure::UnexpectedConsensusMessage);
-    }
-
-    let Some(max_round) = signed_ssv_message
-        .ssv_message()
-        .msg_id()
-        .role()
-        .unwrap()
-        .max_round()
-    else {
-        // Defensive fallback: the guard above already rejected every role
-        // without a max round.
-        return Err(ValidationFailure::UnexpectedConsensusMessage);
-    };
 
     if consensus_message.round > max_round {
         return Err(ValidationFailure::RoundTooHigh);
@@ -1471,6 +1491,143 @@ mod tests {
             result.is_ok(),
             "Expected successful validation with correct hash"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Per-role full-data limit tests
+    // ---------------------------------------------------------------------
+
+    // go-ssv #3244 caps, written as literals so a drift from Go fails here.
+    const COMMITTEE_FULL_DATA_LIMIT: usize = 120;
+    const AGGREGATOR_FULL_DATA_LIMIT: usize = 131_644;
+    const SYNC_COMMITTEE_FULL_DATA_LIMIT: usize = 3_608;
+    const ROLE_FULL_DATA_LIMITS: [(Role, usize); 3] = [
+        (Role::Committee, COMMITTEE_FULL_DATA_LIMIT),
+        (Role::Aggregator, AGGREGATOR_FULL_DATA_LIMIT),
+        (Role::SyncCommittee, SYNC_COMMITTEE_FULL_DATA_LIMIT),
+    ];
+
+    /// Runs the semantic validator on a single-signer `msg_type` message for `role` carrying
+    /// `full_data_len` bytes. Without `root_matches`, the root stays zero, so a message that
+    /// reaches the hash check fails with `InvalidHash`.
+    fn validate_with_full_data(
+        role: Role,
+        msg_type: QbftMessageType,
+        full_data_len: usize,
+        root_matches: bool,
+    ) -> Result<(), ValidationFailure> {
+        let committee_info = create_committee_info(SINGLE_NODE_COMMITTEE);
+        let full_data = vec![0xAB; full_data_len];
+        let mut qbft_message = QbftMessageBuilder::new(role, msg_type).build();
+        if root_matches {
+            qbft_message.root = Hash256::from(hash_data(&full_data));
+        }
+        let signed_msg = create_signed_consensus_message(
+            qbft_message.clone(),
+            vec![OperatorId(1)],
+            full_data,
+            vec![],
+        );
+
+        validate_consensus_message_semantics(
+            &signed_msg,
+            &qbft_message,
+            &committee_info,
+            &HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn test_full_data_at_role_limit_accepted() {
+        for (role, limit) in ROLE_FULL_DATA_LIMITS {
+            let result = validate_with_full_data(role, QbftMessageType::Proposal, limit, true);
+
+            assert_eq!(result, Ok(()), "{role:?} at its limit");
+        }
+    }
+
+    /// One byte over the cap is Ignore-class. The size rule runs before the hash rule, since the
+    /// zero root would otherwise yield `InvalidHash`.
+    #[test]
+    fn test_full_data_one_over_role_limit_ignored_before_hash_check() {
+        for (role, limit) in ROLE_FULL_DATA_LIMITS {
+            let over = limit + 1;
+
+            let result = validate_with_full_data(role, QbftMessageType::Proposal, over, false);
+
+            let failure = result.expect_err("full data one byte over the role limit must fail");
+            assert_eq!(
+                failure,
+                ValidationFailure::FullDataTooBigForRole {
+                    role,
+                    got: over,
+                    max: limit,
+                }
+            );
+            assert_eq!(
+                MessageAcceptance::from(&failure),
+                MessageAcceptance::Ignore,
+                "{role:?}"
+            );
+        }
+    }
+
+    /// Single-signer Prepare and Commit carrying full data keep their Reject verdict, even when
+    /// the payload also exceeds the role limit.
+    #[test]
+    fn test_prepare_or_commit_with_oversized_full_data_rejected() {
+        for (role, limit) in ROLE_FULL_DATA_LIMITS {
+            for msg_type in [QbftMessageType::Prepare, QbftMessageType::Commit] {
+                let result = validate_with_full_data(role, msg_type, limit + 1, false);
+
+                assert_eq!(
+                    result,
+                    Err(ValidationFailure::PrepareOrCommitWithFullData),
+                    "{role:?} {msg_type:?}"
+                );
+            }
+        }
+    }
+
+    /// A non-QBFT role's consensus message is rejected before any full-data rule runs, so neither
+    /// the oversized payload nor the zero root decides the verdict.
+    #[test]
+    fn test_non_qbft_role_rejected_before_full_data_checks() {
+        for role in [
+            Role::ValidatorRegistration,
+            Role::VoluntaryExit,
+            Role::PTCAttester,
+            Role::ProposerPreferences,
+        ] {
+            let result = validate_with_full_data(
+                role,
+                QbftMessageType::Proposal,
+                AGGREGATOR_FULL_DATA_LIMIT + 1,
+                false,
+            );
+
+            assert_eq!(
+                result,
+                Err(ValidationFailure::UnexpectedConsensusMessage),
+                "{role:?}"
+            );
+        }
+    }
+
+    /// Proposer and AggregatorCommittee have no role cap. The `SignedSSVMessage` container owns
+    /// their limit, so a payload above the legacy Aggregator cap still passes.
+    #[test]
+    fn test_proposer_and_aggregator_committee_have_no_full_data_role_limit() {
+        for role in [Role::Proposer, Role::AggregatorCommittee] {
+            let result = validate_with_full_data(
+                role,
+                QbftMessageType::Proposal,
+                AGGREGATOR_FULL_DATA_LIMIT + 1,
+                true,
+            );
+
+            assert_eq!(result, Ok(()), "{role:?}");
+        }
     }
 
     #[test]
