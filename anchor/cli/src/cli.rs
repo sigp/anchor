@@ -549,6 +549,10 @@ pub struct PayloadBuildingOptions {
 #[derive(Parser, Clone, Debug)]
 #[clap(name = "node", about = "Start Anchor node")]
 pub struct Node {
+    /// Override the network configuration for the SSV Glamsterdam fork epoch.
+    #[arg(long, value_name = "EPOCH")]
+    pub glamsterdam_epoch: Option<u64>,
+
     #[clap(flatten)]
     pub security_options: SecurityOptions,
 

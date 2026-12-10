@@ -221,6 +221,9 @@ impl Config {
 /// `cli_args`.
 pub fn from_cli(mut cli_args: Node, global_config: GlobalConfig) -> Result<Config, String> {
     let mut config = Config::new(global_config);
+    if let Some(epoch) = cli_args.glamsterdam_epoch {
+        config.global_config.ssv_network.glamsterdam_epoch = Some(epoch);
+    }
 
     config.key_file = cli_args.security_options.key_file.clone();
     config.password_file = cli_args.security_options.password_file.clone();
@@ -643,7 +646,55 @@ pub fn parse_listening_addresses(network: &NetworkOptions) -> Result<ListenAddre
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use cli::{AnchorSubcommands, Cli};
+
     use super::*;
+
+    #[test]
+    fn node_cli_glamsterdam_epoch_overrides_the_selected_network() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("ssv_network_name.txt", "hoodi-stage"),
+            ("ssv_eth_network.txt", "hoodi"),
+            (
+                "ssv_contract_address.txt",
+                "0x0000000000000000000000000000000000000001",
+            ),
+            ("ssv_contract_block.txt", "1"),
+            ("ssv_domain_type.txt", "00000001"),
+        ] {
+            std::fs::write(stage.path().join(name), value).unwrap();
+        }
+
+        let epoch = |network: [&str; 2], node_flags: &[&str]| {
+            let args = ["anchor", "--data-dir", data_dir.path().to_str().unwrap()]
+                .into_iter()
+                .chain(network)
+                .chain(["node"])
+                .chain(node_flags.iter().copied());
+            let cli = Cli::try_parse_from(args).unwrap();
+            let global = GlobalConfig::try_from(&cli.global_flags).unwrap();
+            let AnchorSubcommands::Node(node) = cli.subcommand else {
+                unreachable!()
+            };
+            from_cli(*node, global)
+                .unwrap()
+                .global_config
+                .ssv_network
+                .glamsterdam_epoch
+        };
+
+        let hoodi = ["--network", "hoodi"];
+        let stage_args = ["--testnet-dir", stage.path().to_str().unwrap()];
+        assert_eq!(epoch(hoodi, &[]), Some(143_616));
+        assert_eq!(epoch(hoodi, &["--glamsterdam-epoch", "0"]), Some(0));
+        assert_eq!(epoch(stage_args, &[]), None);
+        std::fs::write(stage.path().join("glamsterdam_epoch.txt"), "14").unwrap();
+        assert_eq!(epoch(stage_args, &[]), Some(14));
+        assert_eq!(epoch(stage_args, &["--glamsterdam-epoch", "0"]), Some(0));
+    }
 
     #[test]
     fn proposer_delay_default_is_disabled() {

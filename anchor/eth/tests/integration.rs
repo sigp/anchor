@@ -26,7 +26,7 @@ use common::*;
 struct PanicSlashingProtection;
 
 impl SlashingProtection for PanicSlashingProtection {
-    fn register_validator(&self, _public_key: bls::PublicKeyBytes) -> Result<(), String> {
+    fn register_validator(&self, _public_key: PublicKeyBytes, _live: bool) -> Result<(), String> {
         panic!("intentional panic for block-boundary regression test");
     }
 }

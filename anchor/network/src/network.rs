@@ -964,6 +964,7 @@ mod tests {
 
     use fork::{Fork, ForkConfig, ForkLifecycle};
     use global_config::data_dir::DataDir;
+    use libp2p_swarm_test::SwarmExt;
     use network_utils::listen_addr::{ListenAddr, ListenAddress};
     use ssv_types::domain_type::DomainType;
     use subnet_service::topic::create_topic;
@@ -983,6 +984,17 @@ mod tests {
     const TEST_MESSAGE_RATE: f64 = 1.5;
     /// Channel capacities: the tests drive the handlers directly, so nothing is queued.
     const TEST_CHANNEL_CAPACITY: usize = 1;
+    /// Hang guard for the tests that connect two in-memory swarms.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    /// ssvlabs/ssv#3254's Alan subnet 42 payload and its v1 and v2 IDs.
+    const GOLDEN_TOPIC: &str = "ssv.v2.42";
+    const GOLDEN_PAYLOAD: &[u8] = b"ssv msg-id golden payload";
+    const GOLDEN_V1: &str = "a38a671605aade2900000000";
+    const GOLDEN_V2: &str = "59b035414a95783d55f13846b194abaecc79f595";
+    /// One second into 1970, which the wall clock has long passed.
+    const PAST_ACTIVATION: Duration = Duration::from_secs(1);
+    /// An activation the wall clock never reaches.
+    const FUTURE_ACTIVATION: Duration = Duration::MAX;
 
     /// A `MessageReceiver` that never sees a message, because these tests drive the network's
     /// handlers directly instead of gossiping.
@@ -1051,10 +1063,19 @@ mod tests {
         async fn new(
             initial_lifecycle: impl FnOnce(&ForkConfig, &ForkConfig) -> ForkLifecycle,
         ) -> Self {
+            Self::with_config(initial_lifecycle, |_| {}).await
+        }
+
+        /// As `new`, with `configure` applied to the test config before the behaviour is built.
+        async fn with_config(
+            initial_lifecycle: impl FnOnce(&ForkConfig, &ForkConfig) -> ForkLifecycle,
+            configure: impl FnOnce(&mut Config),
+        ) -> Self {
             let temp_dir = TempDir::new().expect("should create temp directory for network dir");
             let data_dir =
                 DataDir::new(temp_dir.path().to_path_buf()).expect("should create data dir");
-            let config = test_config(data_dir.network_dir());
+            let mut config = test_config(data_dir.network_dir());
+            configure(&mut config);
 
             let (fork_schedule, alan_config, boole_config) = test_fork_schedule();
             let (lifecycle_tx, lifecycle_rx) =
@@ -1205,6 +1226,76 @@ mod tests {
         }
     }
 
+    /// The ID the gossipsub behaviour built by `AnchorBehaviour::new` assigns to the golden
+    /// payload when the config carries `activation`.
+    ///
+    /// Gossipsub exposes neither its config nor its ID function, and `publish` only returns the
+    /// ID once a connected peer is subscribed to the topic, so a plain gossipsub peer subscribes
+    /// over an in-memory connection first.
+    async fn published_message_id(activation: Option<Duration>) -> gossipsub::MessageId {
+        let fixture = TestBehaviour::with_config(normal_on_alan, |config| {
+            config.gossip_message_id_v2_activation = activation;
+        })
+        .await;
+        let mut publisher = Swarm::new_ephemeral_tokio(|_| fixture.behaviour);
+        let mut subscriber: Swarm<gossipsub::Behaviour> = Swarm::new_ephemeral_tokio(|keypair| {
+            gossipsub::Behaviour::new(
+                gossipsub::MessageAuthenticity::Signed(keypair),
+                gossipsub::Config::default(),
+            )
+            .expect("test gossipsub behaviour should be valid")
+        });
+        let topic = IdentTopic::new(GOLDEN_TOPIC);
+        subscriber
+            .behaviour_mut()
+            .subscribe(&topic)
+            .expect("subscriber should subscribe");
+        subscriber
+            .listen_on(Protocol::Memory(0).into())
+            .expect("subscriber should listen in memory");
+
+        let subscribed = async {
+            let address = loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    subscriber.select_next_some().await
+                {
+                    break address;
+                }
+            };
+            publisher
+                .dial(address)
+                .expect("publisher should dial the subscriber");
+            loop {
+                tokio::select! {
+                    event = publisher.select_next_some() => {
+                        if let SwarmEvent::Behaviour(AnchorBehaviourEvent::Gossipsub(
+                            gossipsub::Event::Subscribed { peer_id, topic: subscribed, .. },
+                        )) = event
+                            && peer_id == *subscriber.local_peer_id()
+                            && subscribed == topic.hash()
+                        {
+                            break;
+                        }
+                    }
+                    _ = subscriber.select_next_some() => {}
+                }
+            }
+        };
+        tokio::time::timeout(TEST_TIMEOUT, subscribed)
+            .await
+            .expect("in-memory subscriber should subscribe before timeout");
+
+        publisher
+            .behaviour_mut()
+            .gossipsub
+            .publish(topic, GOLDEN_PAYLOAD)
+            .expect("publish should reach the subscribed peer")
+    }
+
+    fn golden_id(id_hex: &str) -> gossipsub::MessageId {
+        gossipsub::MessageId::from(hex::decode(id_hex).expect("valid Go reference vector"))
+    }
+
     // ==================== ENR domain reconciliation tests ====================
 
     #[tokio::test]
@@ -1321,6 +1412,39 @@ mod tests {
             seq_after_reconcile,
             "re-applying an unchanged domain must not rewrite the ENR"
         );
+    }
+
+    // ==================== Gossip message ID wiring tests ====================
+
+    /// Without a configured activation the built behaviour has to keep the v1 ID.
+    #[tokio::test]
+    async fn test_behaviour_uses_the_v1_gossip_message_id_without_an_activation() {
+        // Arrange and act
+        let message_id = published_message_id(None).await;
+
+        // Assert
+        assert_eq!(message_id, golden_id(GOLDEN_V1));
+    }
+
+    /// The configured activation has to reach the built behaviour, and be compared with the
+    /// wall clock: a dropped activation or a clock stuck at zero would keep v1 here.
+    #[tokio::test]
+    async fn test_behaviour_uses_the_v2_gossip_message_id_after_the_configured_activation() {
+        // Arrange and act
+        let message_id = published_message_id(Some(PAST_ACTIVATION)).await;
+
+        // Assert
+        assert_eq!(message_id, golden_id(GOLDEN_V2));
+    }
+
+    /// A configured activation the wall clock has not reached must not switch the ID early.
+    #[tokio::test]
+    async fn test_behaviour_keeps_the_v1_gossip_message_id_before_the_configured_activation() {
+        // Arrange and act
+        let message_id = published_message_id(Some(FUTURE_ACTIVATION)).await;
+
+        // Assert
+        assert_eq!(message_id, golden_id(GOLDEN_V1));
     }
 
     // ==================== Topic scoring tests ====================

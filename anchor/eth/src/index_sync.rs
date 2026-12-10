@@ -9,7 +9,7 @@ use ssv_types::{ValidatorIndex, ValidatorMetadata};
 use task_executor::TaskExecutor;
 use tokio::{
     select,
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
     time::sleep,
 };
 use tracing::{debug, error, info, trace, warn};
@@ -34,14 +34,13 @@ pub fn start_validator_index_syncer(
     nodes: Arc<BeaconNodeFallback<impl SlotClock + 'static>>,
     db: Arc<NetworkDatabase>,
     executor: TaskExecutor,
-) -> Tx {
-    let (tx, rx) = unbounded_channel();
+    rx: UnboundedReceiver<PublicKeyBytes>,
+) {
     let sync_executor = executor.clone();
     executor.spawn(
         validator_index_syncer(nodes, db, rx, sync_executor),
         INDEX_SYNCER_NAME,
     );
-    tx
 }
 
 async fn validator_index_syncer(

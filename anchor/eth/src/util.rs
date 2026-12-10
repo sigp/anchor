@@ -1,10 +1,13 @@
 use std::{borrow::Cow, collections::HashSet, num::NonZeroUsize, time::Duration};
 
 use alloy::{
-    primitives::{Address, Bytes, Keccak256, keccak256},
-    providers::{ProviderBuilder, RootProvider},
+    primitives::{Address, B256, Bytes, Keccak256, keccak256},
+    providers::{Provider, ProviderBuilder, RootProvider},
     rpc::client::RpcClient,
-    transports::{Transport, http::Http, layers::FallbackLayer},
+    transports::{
+        BoxTransport, Transport, TransportErrorKind, TransportFut, http::Http,
+        layers::FallbackLayer,
+    },
 };
 use bls::{PublicKeyBytes, Signature};
 use database::NetworkDatabase;
@@ -14,7 +17,7 @@ use sensitive_url::SensitiveUrl;
 use ssv_types::{
     ClusterId, ENCRYPTED_KEY_LENGTH, OperatorId, Share, ValidatorMetadata, is_valid_committee_size,
 };
-use tower::ServiceBuilder;
+use tower::{Service, ServiceBuilder};
 use tracing::trace;
 use types::Graffiti;
 
@@ -24,6 +27,10 @@ use crate::{error::ExecutionError, sync::MAX_OPERATORS};
 pub const BLS_SIGNATURE_LENGTH: usize = 96;
 // phase0.PublicKeyLength
 pub const BLS_PUBLIC_KEY_LENGTH: usize = 48;
+
+pub(crate) fn legacy_shares_length(operators: usize) -> usize {
+    BLS_SIGNATURE_LENGTH + operators * (BLS_PUBLIC_KEY_LENGTH + ENCRYPTED_KEY_LENGTH)
+}
 
 // Parses shares from a ValidatorAdded event
 // Event contains a bytes stream of the form
@@ -39,7 +46,7 @@ pub fn parse_shares<'s>(
     // Calculate offsets for different components within the shares
     let signature_offset = BLS_SIGNATURE_LENGTH;
     let pub_keys_offset = BLS_PUBLIC_KEY_LENGTH * operator_count + signature_offset;
-    let shares_expected_length = ENCRYPTED_KEY_LENGTH * operator_count + pub_keys_offset;
+    let shares_expected_length = legacy_shares_length(operator_count);
 
     // Validate total length of shares
     if shares_expected_length != shares.len() {
@@ -103,6 +110,10 @@ pub fn construct_validator_metadata(
     })
 }
 
+pub(crate) fn registration_message(owner: &Address, nonce: u16) -> B256 {
+    keccak256(format!("{owner}:{nonce}"))
+}
+
 // Verify that the signature over the share data is correct
 pub fn verify_signature(
     signature: &[u8],
@@ -110,10 +121,6 @@ pub fn verify_signature(
     owner: &Address,
     public_key: &PublicKeyBytes,
 ) -> bool {
-    // Hash the owner and nonce concatenated
-    let data = format!("{owner}:{nonce}");
-    let hash = keccak256(data);
-
     // Deserialize the signature
     let signature = match Signature::deserialize(signature) {
         Ok(sig) => sig,
@@ -126,7 +133,7 @@ pub fn verify_signature(
     };
 
     // Verify the signature against the message
-    signature.verify(&public_key, hash)
+    signature.verify(&public_key, registration_message(owner, nonce))
 }
 
 // Perform basic verification on the operator set
@@ -209,33 +216,90 @@ pub fn compute_cluster_id(owner: Address, operator_ids: &[u64]) -> ClusterId {
 
 // Create a http provider with fallbacks
 pub fn http_with_timeout_and_fallback(http_urls: &[SensitiveUrl]) -> RootProvider {
-    execution_http_provider(http_urls, None)
+    http_for_registry(http_urls, None).0
 }
 
 /// One provider per endpoint keeps each fee history scan on a coherent execution view.
-pub(crate) fn fee_history_http_providers(http_urls: &[SensitiveUrl]) -> Vec<RootProvider> {
+pub(crate) fn fee_history_http_providers(
+    http_urls: &[SensitiveUrl],
+    expected_chain: Option<u64>,
+) -> Vec<RootProvider> {
     let request_timeout = Duration::from_secs(crate::sync::CONNECT_TIMEOUT);
+    let base = Client::builder()
+        .connect_timeout(request_timeout)
+        .timeout(request_timeout)
+        .build()
+        .expect("Valid client");
     http_urls
         .iter()
-        .map(|url| execution_http_provider(std::slice::from_ref(url), Some(request_timeout)))
+        .map(|url| {
+            let http = Http::with_client(base.clone(), url.expose_full().clone());
+            provider_from_transports(vec![chain_checked_transport(http, expected_chain)])
+        })
         .collect()
 }
 
-fn execution_http_provider(http_urls: &[SensitiveUrl], timeout: Option<Duration>) -> RootProvider {
-    // Base client with connect timeout
-    let mut client =
-        Client::builder().connect_timeout(Duration::from_secs(crate::sync::CONNECT_TIMEOUT));
-    if let Some(timeout) = timeout {
-        client = client.timeout(timeout);
-    }
-    let base = client.build().expect("Valid client");
-
-    let http_transports: Vec<_> = http_urls
+pub(crate) fn http_for_registry(
+    urls: &[SensitiveUrl],
+    expected_chain: Option<u64>,
+) -> (RootProvider, Vec<RootProvider>) {
+    let base = Client::builder()
+        .connect_timeout(Duration::from_secs(crate::sync::CONNECT_TIMEOUT))
+        .build()
+        .expect("Valid client");
+    let transports: Vec<_> = urls
         .iter()
-        .map(|u| Http::with_client(base.clone(), u.expose_full().clone()))
+        .map(|url| {
+            let http = Http::with_client(base.clone(), url.expose_full().clone());
+            chain_checked_transport(http, expected_chain)
+        })
         .collect();
+    let sources = transports
+        .iter()
+        .map(|transport| {
+            ProviderBuilder::default()
+                .connect_client(RpcClient::builder().transport(transport.clone(), false))
+        })
+        .collect();
+    (provider_from_transports(transports), sources)
+}
 
-    provider_from_transports(http_transports)
+fn chain_checked_transport(http: Http<Client>, expected: Option<u64>) -> BoxTransport {
+    let Some(expected) = expected else {
+        return http.boxed();
+    };
+    let endpoint: RootProvider = ProviderBuilder::default()
+        .connect_client(RpcClient::builder().transport(http.clone(), false));
+    let verified = std::sync::Arc::new(tokio::sync::OnceCell::<()>::new());
+    tower::service_fn(move |packet| -> TransportFut<'static> {
+        let endpoint = endpoint.clone();
+        let verified = verified.clone();
+        let mut http = http.clone();
+        Box::pin(async move {
+            // A temporarily offline fallback can join later. Verify its chain before using it.
+            verified
+                .get_or_try_init(|| async {
+                    let actual = tokio::time::timeout(
+                        crate::registration_lookup::RPC_TIMEOUT,
+                        endpoint.get_chain_id(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        TransportErrorKind::custom_str("Timed out checking EL chain ID")
+                    })??;
+                    if actual != expected {
+                        let msg = format!(
+                            "EL chain ID {actual} differs from configured chain ID {expected}"
+                        );
+                        return Err(TransportErrorKind::custom_str(&msg));
+                    }
+                    Ok::<(), alloy::transports::TransportError>(())
+                })
+                .await?;
+            http.call(packet).await
+        })
+    })
+    .boxed()
 }
 
 // Create a fallback provider with the provided transports

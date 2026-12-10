@@ -260,7 +260,8 @@ mod tests {
         let mut conn = db.connection().unwrap();
         let tx = conn.transaction().unwrap();
         let mut pending = PendingStateUpdates::default();
-        db.processed_block_tx(number, &tx, &mut pending).unwrap();
+        db.processed_block_tx(number, None, &tx, &mut pending)
+            .unwrap();
         tx.commit().unwrap();
         drop(conn);
         db.publish_pending_state_updates(pending);

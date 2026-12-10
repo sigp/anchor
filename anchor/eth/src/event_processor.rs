@@ -6,9 +6,7 @@ use bls::PublicKeyBytes;
 use database::{NetworkDatabase, PendingStateUpdates, SlashingProtection};
 use indexmap::IndexSet;
 use rusqlite::{Connection, Transaction};
-use ssv_types::{
-    Cluster, ClusterId, Operator, OperatorId, ValidatorIndex, validate_share_public_keys,
-};
+use ssv_types::{Cluster, ClusterId, Operator, OperatorId, ValidatorIndex};
 use tracing::{debug, error, info, instrument, trace, warn};
 
 use crate::{
@@ -16,6 +14,7 @@ use crate::{
     event_parser::EventDecoder,
     generated::SSVContract,
     index_sync, metrics,
+    sharepop::{ProofDomain, read_registration},
     util::*,
     voluntary_exit_processor::{ExitRequest, ExitTx},
 };
@@ -40,6 +39,24 @@ pub enum Mode {
     KeySplit,
 }
 
+#[derive(Clone, Copy)]
+struct RegistrationFork {
+    epoch: u64,
+    domain: ProofDomain,
+}
+
+#[derive(Clone, Copy)]
+enum RegistrationSource {
+    Legacy,
+    ExecutionLayer { first_proof_block: Option<u64> },
+}
+
+#[derive(Default)]
+struct ValidatorCounts {
+    added: u64,
+    removed: u64,
+}
+
 enum PostCommitAction {
     IndexSync(PublicKeyBytes),
     ValidatorExit(ExitRequest),
@@ -55,125 +72,158 @@ pub struct EventProcessor {
     pub db: Arc<NetworkDatabase>,
     /// Signal if we should only do relevant keysplitting processing
     mode: Mode,
+    registration_fork: Option<RegistrationFork>,
 }
 
 impl EventProcessor {
     /// Construct a new EventProcessor
     pub fn new(db: Arc<NetworkDatabase>, mode: Mode) -> Self {
-        Self { db, mode }
+        Self {
+            db,
+            mode,
+            registration_fork: None,
+        }
     }
 
-    /// Process a fetched batch of logs.
-    ///
-    /// The fetch layer can hand us logs spanning multiple blocks, but PR2 commits and publishes
-    /// one block at a time. We therefore buffer each block's logs, flush them when the block
-    /// number changes, and finally flush `end_block` even if it had no relevant logs so
-    /// `last_processed_block` still advances across empty blocks.
-    #[instrument(skip(self, logs), fields(logs_count = logs.len()), level = "debug")]
+    /// Enable the proof layout. The sync layer says which blocks use it.
+    /// KeySplit only tracks the owner nonce and does not classify registrations.
+    pub fn with_registration_fork(mut self, epoch: u64, chain_id: u64, contract: Address) -> Self {
+        if matches!(self.mode, Mode::Node { .. }) {
+            self.registration_fork = Some(RegistrationFork {
+                epoch,
+                domain: ProofDomain { chain_id, contract },
+            });
+        }
+        self
+    }
+
+    /// Process logs with the legacy registration rule, including blockless local events.
     pub fn process_logs(
         &self,
         logs: Vec<Log>,
         live: bool,
         end_block: u64,
     ) -> Result<(), ExecutionError> {
+        self.process_batch(logs, live, end_block, RegistrationSource::Legacy)
+    }
+
+    /// Process a fetched batch of logs. Blocks from `first_proof_block` use the registration
+    /// proof rule. Earlier blocks, and every block when it is `None`, use the legacy rule.
+    pub fn process_logs_from_fork_block(
+        &self,
+        logs: Vec<Log>,
+        live: bool,
+        end_block: u64,
+        first_proof_block: Option<u64>,
+    ) -> Result<(), ExecutionError> {
+        // An unnumbered registration could belong to any block in the range. Check before
+        // committing an earlier group so the range can be fetched again from the same cursor.
+        if self.registration_fork.is_some()
+            && logs.iter().any(|log| {
+                log.block_number.is_none()
+                    && log.topic0() == Some(&SSVContract::ValidatorAdded::SIGNATURE_HASH)
+            })
+        {
+            return Err(ExecutionError::SyncError(
+                "ValidatorAdded log has no execution block number".into(),
+            ));
+        }
+        self.process_batch(
+            logs,
+            live,
+            end_block,
+            RegistrationSource::ExecutionLayer { first_proof_block },
+        )
+    }
+
+    /// Commit each block separately, then advance through the end of the range.
+    #[instrument(skip(self, logs, source), fields(logs_count = logs.len()), level = "debug")]
+    fn process_batch(
+        &self,
+        logs: Vec<Log>,
+        live: bool,
+        end_block: u64,
+        source: RegistrationSource,
+    ) -> Result<(), ExecutionError> {
         let logs_count = logs.len();
         debug!(logs_count, "Starting log processing");
         let timer = metrics::start_timer(&metrics::EXECUTION_LOG_PROCESSING_TIME);
 
         // Counters for summary logging
-        let mut validators_added = 0;
-        let mut validators_removed = 0;
+        let mut counts = ValidatorCounts::default();
 
         let mut conn = self
             .db
             .connection()
             .map_err(|e| ExecutionError::Database(e.to_string()))?;
 
-        // Buffer the current block so each transaction/process step owns exactly one block.
-        let mut current_block = None;
-        let mut block_logs = Vec::new();
-
-        for log in logs {
-            let block_number = log.block_number.unwrap_or(end_block);
-
-            // We hit a block boundary, so flush the previous block before buffering this one.
-            if current_block
-                .is_some_and(|current_block_number| current_block_number != block_number)
-            {
-                self.flush_current_block_if_any(
-                    &mut conn,
-                    &mut current_block,
-                    &mut block_logs,
-                    live,
-                    &mut validators_added,
-                    &mut validators_removed,
-                )?;
-            }
-
-            current_block = Some(block_number);
-            block_logs.push(log);
+        let mut last_flushed_block = None;
+        for block in logs.chunk_by(|a, b| {
+            a.block_number.unwrap_or(end_block) == b.block_number.unwrap_or(end_block)
+        }) {
+            let block_number = block[0].block_number.unwrap_or(end_block);
+            let domain = self.registration_domain(block, block_number, source)?;
+            self.process_block_logs(&mut conn, block, live, block_number, domain, &mut counts)?;
+            last_flushed_block = Some(block_number);
         }
 
-        // Flush the final buffered block. The loop above only flushes when it sees the next block.
-        let last_flushed_block = self.flush_current_block_if_any(
-            &mut conn,
-            &mut current_block,
-            &mut block_logs,
-            live,
-            &mut validators_added,
-            &mut validators_removed,
-        )?;
-
         if last_flushed_block != Some(end_block) {
-            // The fetched range ended on a block with no relevant logs, so flush an empty block
-            // to still advance `last_processed_block` to `end_block`.
-            self.process_block_logs(
-                &mut conn,
-                &[],
-                live,
-                end_block,
-                &mut validators_added,
-                &mut validators_removed,
-            )?;
+            self.process_block_logs(&mut conn, &[], live, end_block, None, &mut counts)?;
         }
 
         metrics::stop_timer(timer);
 
         // Log summaries for validator operations
-        if validators_added > 0 {
-            debug!(count = validators_added, "Added validators");
+        if counts.added > 0 {
+            debug!(count = counts.added, "Added validators");
         }
-        if validators_removed > 0 {
-            debug!(count = validators_removed, "Removed validators");
+        if counts.removed > 0 {
+            debug!(count = counts.removed, "Removed validators");
         }
 
         debug!(logs_count, "Completed processing logs");
         Ok(())
     }
 
-    fn flush_current_block_if_any(
+    fn registration_domain(
         &self,
-        conn: &mut Connection,
-        current_block: &mut Option<u64>,
-        block_logs: &mut Vec<Log>,
-        live: bool,
-        validators_added: &mut u64,
-        validators_removed: &mut u64,
-    ) -> Result<Option<u64>, ExecutionError> {
-        let Some(block_number) = current_block.take() else {
+        block: &[Log],
+        block_number: u64,
+        source: RegistrationSource,
+    ) -> Result<Option<ProofDomain>, ExecutionError> {
+        let (Some(fork), RegistrationSource::ExecutionLayer { first_proof_block }) =
+            (self.registration_fork, source)
+        else {
             return Ok(None);
         };
 
-        self.process_block_logs(
-            conn,
-            block_logs,
-            live,
-            block_number,
-            validators_added,
-            validators_removed,
-        )?;
-        block_logs.clear();
-        Ok(Some(block_number))
+        // One fork verdict covers all registrations in this block, including before activation.
+        let mut block_hash = None;
+        for log in block
+            .iter()
+            .filter(|log| log.topic0() == Some(&SSVContract::ValidatorAdded::SIGNATURE_HASH))
+        {
+            let hash = log
+                .block_hash
+                .filter(|hash| !hash.is_zero())
+                .ok_or_else(|| {
+                    ExecutionError::SyncError(format!(
+                        "ValidatorAdded log in block {block_number} has no execution block hash"
+                    ))
+                })?;
+            if block_hash
+                .replace(hash)
+                .is_some_and(|previous| previous != hash)
+            {
+                return Err(ExecutionError::SyncError(format!(
+                    "ValidatorAdded logs in block {block_number} have inconsistent block hashes"
+                )));
+            }
+        }
+
+        Ok(first_proof_block
+            .filter(|first| block_number >= *first)
+            .map(|_| fork.domain))
     }
 
     fn process_block_logs(
@@ -182,8 +232,8 @@ impl EventProcessor {
         logs: &[Log],
         live: bool,
         block_number: u64,
-        validators_added: &mut u64,
-        validators_removed: &mut u64,
+        proof_domain: Option<ProofDomain>,
+        counts: &mut ValidatorCounts,
     ) -> Result<(), ExecutionError> {
         let tx = conn
             .transaction()
@@ -215,11 +265,18 @@ impl EventProcessor {
                     self.process_operator_removed(log, &tx, &mut state_updates)
                 }
                 SSVContract::ValidatorAdded::SIGNATURE_HASH => self
-                    .process_validator_added(log, &tx, &mut state_updates, &mut post_commit_actions)
-                    .inspect(|_| *validators_added += 1),
+                    .process_validator_added(
+                        log,
+                        live,
+                        proof_domain,
+                        &tx,
+                        &mut state_updates,
+                        &mut post_commit_actions,
+                    )
+                    .inspect(|_| counts.added += 1),
                 SSVContract::ValidatorRemoved::SIGNATURE_HASH => self
                     .process_validator_removed(log, &tx, &mut state_updates)
-                    .inspect(|_| *validators_removed += 1),
+                    .inspect(|_| counts.removed += 1),
                 SSVContract::ClusterLiquidated::SIGNATURE_HASH => {
                     self.process_cluster_liquidated(log, &tx, &mut state_updates)
                 }
@@ -284,7 +341,12 @@ impl EventProcessor {
         }
 
         self.db
-            .processed_block_tx(block_number, &tx, &mut state_updates)
+            .processed_block_tx(
+                block_number,
+                self.registration_fork.map(|fork| fork.epoch),
+                &tx,
+                &mut state_updates,
+            )
             .map_err(|e| ExecutionError::Database(e.to_string()))?;
 
         tx.commit()
@@ -461,6 +523,8 @@ impl EventProcessor {
     fn process_validator_added(
         &self,
         log: &Log,
+        live: bool,
+        proof_domain: Option<ProofDomain>,
         tx: &Transaction<'_>,
         state_updates: &mut PendingStateUpdates,
         post_commit_actions: &mut Vec<PostCommitAction>,
@@ -502,30 +566,22 @@ impl EventProcessor {
 
         // Parse the share byte stream into a list of valid Shares and then verify the signature
         trace!(cluster_id = ?cluster_id, "Parsing and verifying shares");
-        let (signature, shares) =
-            parse_shares(&shares, &operator_ids, &cluster_id, &validator_pubkey).map_err(|e| {
-                ExecutionError::InvalidEvent(format!("Failed to parse shares. {e}"))
-            })?;
-
-        if !verify_signature(signature, nonce, &owner, &validator_pubkey) {
-            return Err(ExecutionError::InvalidEvent(
-                "Signature verification failed".to_string(),
-            ));
-        }
-
-        // The owner proved it holds the validator key, but the shares may still be inconsistent
-        // with it. Reject those like go-ssv does, so that both clients agree on which validators
-        // a cluster runs.
-        let share_pubkeys: Vec<_> = shares
-            .iter()
-            .map(|share| (share.operator_id, share.share_pubkey))
-            .collect();
-        validate_share_public_keys(&validator_pubkey, &share_pubkeys)
-            .map_err(|e| ExecutionError::InvalidEvent(format!("Invalid share public keys: {e}")))?;
+        let shares = read_registration(
+            &shares,
+            &operator_ids,
+            &cluster_id,
+            &validator_pubkey,
+            &owner,
+            nonce,
+            proof_domain,
+        )
+        .map_err(ExecutionError::InvalidEvent)?;
 
         self.validate_validator_added_conflict(&owner, &validator_pubkey, &cluster_id, tx)?;
 
-        for (operator_id, share_pubkey) in share_pubkeys {
+        for share in &shares {
+            let operator_id = share.operator_id;
+            let share_pubkey = share.share_pubkey;
             if let Some(existing_validator) = self
                 .db
                 .validator_using_share_key_tx(operator_id, &share_pubkey, tx)
@@ -560,7 +616,7 @@ impl EventProcessor {
 
         // First, do the slashing protection database...
         slashing_protection
-            .register_validator(validator_pubkey)
+            .register_validator(validator_pubkey, live)
             .map_err(|e| {
                 ExecutionError::Database(format!(
                     "Failed to insert validator into slashing db: {e}"

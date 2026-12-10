@@ -143,7 +143,7 @@ fn local_proposer_assignment_at_slot(
 
 impl Client {
     /// Runs the Anchor Client
-    pub async fn run<E: EthSpec>(executor: TaskExecutor, config: Config) -> Result<(), String> {
+    pub async fn run<E: EthSpec>(executor: TaskExecutor, mut config: Config) -> Result<(), String> {
         // Attempt to raise soft fd limit. The behavior is OS specific:
         // `linux` - raise soft fd limit to hard
         // `macos` - raise soft fd limit to `min(kernel limit, hard fd limit)`
@@ -407,6 +407,17 @@ impl Client {
             Duration::from_secs(genesis_time),
             spec.get_slot_duration(),
         );
+        let glamsterdam_epoch = config.global_config.ssv_network.glamsterdam_epoch;
+        config.network.gossip_message_id_v2_activation =
+            gossip_message_id_v2_activation::<E>(glamsterdam_epoch, &slot_clock)?;
+        match glamsterdam_epoch.zip(config.network.gossip_message_id_v2_activation) {
+            Some((glamsterdam_epoch, activation)) => info!(
+                glamsterdam_epoch,
+                activation_unix_seconds = activation.as_secs(),
+                "Gossip message ID v2 activates at the SSV Glamsterdam fork epoch"
+            ),
+            None => info!("SSV Glamsterdam fork epoch not set, gossip message ID stays v1"),
+        }
 
         beacon_nodes.set_slot_clock(slot_clock.clone());
         proposer_nodes.set_slot_clock(slot_clock.clone());
@@ -473,9 +484,7 @@ impl Client {
             executor.clone(),
         )?;
 
-        // Start validator index syncer
-        let index_sync_tx =
-            start_validator_index_syncer(beacon_nodes.clone(), database.clone(), executor.clone());
+        let (index_sync_tx, index_sync_rx) = unbounded_channel();
 
         // We create the channel here so that we can pass the receiver to the syncer. But we need to
         // delay starting the voluntary exit processor until we have created the validator store.
@@ -489,6 +498,15 @@ impl Client {
             exit_tx,
             slashing_protection.clone(),
             eth::Config {
+                genesis_time,
+                epoch_duration: spec
+                    .get_slot_duration()
+                    .checked_mul(
+                        u32::try_from(E::slots_per_epoch())
+                            .map_err(|_| "Slots per epoch exceeds u32")?,
+                    )
+                    .ok_or("Epoch duration overflow")?,
+                chain_id: spec.deposit_chain_id,
                 http_urls: config.execution_nodes.clone(),
                 ws_url: config.execution_nodes_websocket,
                 network: config.global_config.ssv_network.clone(),
@@ -496,6 +514,14 @@ impl Client {
         )
         .await
         .map_err(|e| format!("Unable to create syncer: {e}"))?;
+
+        // Startup may have replaced stale registry state. Only now let the indexer read it.
+        start_validator_index_syncer(
+            beacon_nodes.clone(),
+            database.clone(),
+            executor.clone(),
+            index_sync_rx,
+        );
 
         // Access to the sync status. This can be passed around to condition duties based on whether
         // we are synced.
@@ -627,6 +653,8 @@ impl Client {
         let (outcome_tx, outcome_rx) = mpsc::channel::<message_receiver::Outcome>(9000);
 
         let message_receiver = NetworkMessageReceiver::<E, _, _>::new(
+            slot_clock.clone(),
+            glamsterdam_epoch,
             processor_senders.clone(),
             qbft_manager.clone(),
             signature_collector.clone(),
@@ -1038,6 +1066,34 @@ async fn init_from_beacon_node<E: EthSpec>(
     Ok((genesis.genesis_time, genesis.genesis_validators_root))
 }
 
+fn gossip_message_id_v2_activation<E: EthSpec>(
+    epoch: Option<u64>,
+    slot_clock: &impl SlotClock,
+) -> Result<Option<Duration>, String> {
+    let Some(epoch) = epoch else {
+        return Ok(None);
+    };
+    if epoch == 0 {
+        // Go treats the wall-clock epoch as zero before genesis.
+        return Ok(Some(Duration::ZERO));
+    }
+    epoch
+        .checked_mul(E::slots_per_epoch())
+        .and_then(|slots| {
+            // The receiver must be able to represent the absolute activation slot too.
+            slot_clock.genesis_slot().as_u64().checked_add(slots)?;
+            let offset = eth::checked_fork_offset(slot_clock.slot_duration(), slots)?;
+            slot_clock.genesis_duration().checked_add(offset)
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "SSV Glamsterdam fork epoch {epoch} (from --glamsterdam-epoch or \
+                 glamsterdam_epoch.txt) is too far in the future to schedule on this network"
+            )
+        })
+}
+
 async fn wait_for_genesis(genesis_time: u64) -> Result<(), String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1071,6 +1127,96 @@ pub fn load_pem_certificate<P: AsRef<Path>>(pem_path: P) -> Result<Certificate, 
         .read_to_end(&mut buf)
         .map_err(|e| format!("Unable to read certificate file: {e}"))?;
     Certificate::from_pem(&buf).map_err(|e| format!("Unable to parse certificate: {e}"))
+}
+
+#[cfg(test)]
+mod gossip_message_id_v2_activation_tests {
+    use slot_clock::ManualSlotClock;
+    use types::MinimalEthSpec;
+
+    use super::*;
+
+    const GENESIS_TIME: Duration = Duration::from_secs(120);
+    const SLOT_DURATION_SECONDS: u64 = 12;
+
+    fn clock() -> ManualSlotClock {
+        ManualSlotClock::new(
+            Slot::new(100),
+            GENESIS_TIME,
+            Duration::from_secs(SLOT_DURATION_SECONDS),
+        )
+    }
+
+    #[test]
+    fn gossip_message_id_v2_activation_distinguishes_unset_from_epoch_zero() {
+        let clock = clock();
+        assert_eq!(
+            gossip_message_id_v2_activation::<MinimalEthSpec>(None, &clock),
+            Ok(None)
+        );
+        assert_eq!(
+            gossip_message_id_v2_activation::<MinimalEthSpec>(Some(0), &clock),
+            Ok(Some(Duration::ZERO))
+        );
+    }
+
+    #[test]
+    fn gossip_message_id_v2_activation_uses_the_clock_genesis() {
+        let clock = clock();
+        let epoch = 2;
+        let epoch_duration =
+            Duration::from_secs(MinimalEthSpec::slots_per_epoch() * SLOT_DURATION_SECONDS);
+        assert_eq!(
+            gossip_message_id_v2_activation::<MinimalEthSpec>(Some(epoch), &clock),
+            Ok(Some(GENESIS_TIME + epoch_duration * 2))
+        );
+    }
+
+    #[test]
+    fn gossip_message_id_v2_activation_handles_more_than_u32_elapsed_slots() {
+        let clock = ManualSlotClock::new(Slot::new(100), GENESIS_TIME, Duration::from_secs(1));
+        assert_eq!(
+            gossip_message_id_v2_activation::<types::MainnetEthSpec>(Some(134_217_728), &clock),
+            Ok(Some(Duration::from_secs(4_294_967_416)))
+        );
+    }
+
+    #[test]
+    fn gossip_message_id_v2_activation_preserves_subsecond_precision() {
+        let clock = ManualSlotClock::new(
+            Slot::new(100),
+            Duration::from_millis(120_250),
+            Duration::from_millis(47),
+        );
+        assert_eq!(
+            gossip_message_id_v2_activation::<types::MainnetEthSpec>(Some(1), &clock),
+            Ok(Some(Duration::from_millis(121_754)))
+        );
+    }
+
+    #[test]
+    fn gossip_message_id_v2_activation_checks_absolute_slot_and_time_overflow() {
+        for (genesis_slot, genesis_time) in [
+            (u64::MAX - 31, GENESIS_TIME),
+            (0, Duration::MAX - Duration::from_secs(31)),
+        ] {
+            let clock = ManualSlotClock::new(
+                Slot::new(genesis_slot),
+                genesis_time,
+                Duration::from_secs(1),
+            );
+            assert!(
+                gossip_message_id_v2_activation::<types::MainnetEthSpec>(Some(1), &clock).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn gossip_message_id_v2_activation_rejects_an_unrepresentable_epoch() {
+        assert!(
+            gossip_message_id_v2_activation::<MinimalEthSpec>(Some(u64::MAX), &clock()).is_err()
+        );
+    }
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@ use libp2p::{
     gossipsub::{Message, MessageAcceptance, MessageId},
 };
 use message_validator::{
-    DutiesProvider, TopicContext, ValidatedMessage, ValidatedSSVMessage, ValidationResult,
-    Validator,
+    DutiesProvider, TopicContext, ValidatedMessage, ValidatedSSVMessage, ValidationFailure,
+    ValidationResult, Validator,
 };
 use operator_doppelganger::OperatorDoppelgangerService;
 use qbft_manager::QbftManager;
@@ -29,6 +29,8 @@ pub struct Outcome {
 
 /// A message receiver that passes messages to responsible managers.
 pub struct NetworkMessageReceiver<E: types::EthSpec, S: SlotClock, D: DutiesProvider> {
+    slot_clock: S,
+    glamsterdam_epoch: Option<u64>,
     processor: processor::Senders,
     qbft_manager: Arc<QbftManager<E, S>>,
     signature_collector: Arc<SignatureCollectorManager<S>>,
@@ -42,6 +44,8 @@ pub struct NetworkMessageReceiver<E: types::EthSpec, S: SlotClock, D: DutiesProv
 impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> NetworkMessageReceiver<E, S, D> {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
+        slot_clock: S,
+        glamsterdam_epoch: Option<u64>,
         processor: processor::Senders,
         qbft_manager: Arc<QbftManager<E, S>>,
         signature_collector: Arc<SignatureCollectorManager<S>>,
@@ -52,6 +56,8 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> NetworkMessag
         doppelganger_service: Option<Arc<OperatorDoppelgangerService>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            slot_clock,
+            glamsterdam_epoch,
             processor,
             qbft_manager,
             signature_collector,
@@ -74,6 +80,16 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
         message: Message,
         topic_context: TopicContext,
     ) -> Result<(), crate::Error> {
+        // Messages can enter validation under both IDs during the switch. Queue delay must
+        // not change which epoch the receiving peer observed.
+        let in_fork_epoch = self.glamsterdam_epoch.is_some_and(|epoch| {
+            self.slot_clock.now().is_some_and(|slot| {
+                (slot - self.slot_clock.genesis_slot())
+                    .epoch(E::slots_per_epoch())
+                    .as_u64()
+                    == epoch
+            })
+        });
         let receiver = self.clone();
         self.processor.urgent_consensus.send_blocking(
             move || {
@@ -86,7 +102,11 @@ impl<E: types::EthSpec, S: SlotClock + 'static, D: DutiesProvider> MessageReceiv
                     propagation_source,
                 );
 
-                let mut action = MessageAcceptance::from(&result);
+                let mut action = match result.as_result() {
+                    Err(ValidationFailure::DuplicatedMessage { .. }
+                        | ValidationFailure::InvalidPartialSignatureTypeCount { .. }) if in_fork_epoch => MessageAcceptance::Ignore,
+                    _ => MessageAcceptance::from(&result),
+                };
 
                 // If we are not synced, do not punish peers to avoid banning peers during
                 // historical sync.
