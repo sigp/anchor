@@ -22,11 +22,15 @@ mod tests {
     const PRE_SHARE_KEY_INDEX_MIGRATION_VERSION: i32 = 2;
     const SHARE_KEY_INDEX_MIGRATION_VERSION: i32 = 3;
     const FEE_RECIPIENT_HISTORY_MIGRATION_VERSION: i32 = 4;
-    const CURRENT_SCHEMA_MIGRATIONS: [i32; 4] = [
+    const REGISTRATION_SCHEDULE_MIGRATION_VERSION: i32 = 5;
+    const REGISTRY_RECOVERY_TARGET_MIGRATION_VERSION: i32 = 6;
+    const CURRENT_SCHEMA_MIGRATIONS: [i32; 6] = [
         PRODUCTION_BASELINE_MIGRATION_VERSION,
         PRE_SHARE_KEY_INDEX_MIGRATION_VERSION,
         SHARE_KEY_INDEX_MIGRATION_VERSION,
         FEE_RECIPIENT_HISTORY_MIGRATION_VERSION,
+        REGISTRATION_SCHEDULE_MIGRATION_VERSION,
+        REGISTRY_RECOVERY_TARGET_MIGRATION_VERSION,
     ];
     const SEEDED_BLOCK_NUMBER: u64 = 42;
 
@@ -108,6 +112,143 @@ mod tests {
     }
 
     #[test]
+    fn public_v4_upgrade_preserves_fee_history_and_registry_progress() {
+        use types::Address;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let public_v4 =
+            refinery::Runner::new(&migrations_through(FEE_RECIPIENT_HISTORY_MIGRATION_VERSION))
+                .set_grouped(true);
+        public_v4.run(&mut conn).unwrap();
+        let owner = Address::repeat_byte(1);
+        let recipient = Address::repeat_byte(2);
+        let checkpoint = FeeRecipientCheckpoint {
+            block_number: 4,
+            block_hash: [4; 32],
+            block_timestamp: 48,
+        };
+        conn.execute(
+            "INSERT INTO metadata (schema_version, domain_type, block_number, network_name, max_operator_id_seen)
+             VALUES (4, 0, ?1, ?2, 7)",
+            params![SEEDED_BLOCK_NUMBER, TEST_NETWORK_1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO fee_recipient_history (block_number, log_index, block_timestamp, owner, recipient)
+             VALUES (2, 0, 24, ?1, ?2)",
+            params![owner.as_slice(), recipient.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO fee_recipient_checkpoint (singleton, block_number, block_hash, block_timestamp)
+             VALUES (1, ?1, ?2, ?3)",
+            params![checkpoint.block_number, checkpoint.block_hash.as_slice(), checkpoint.block_timestamp],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db =
+            NetworkDatabase::new(&path, &generators::pubkey::random_rsa(), TEST_NETWORK_1).unwrap();
+        assert_eq!(db.registry_progress().unwrap(), (SEEDED_BLOCK_NUMBER, None));
+        assert_eq!(db.fee_recipient_checkpoint().unwrap(), Some(checkpoint));
+        db.set_fee_recipient_checkpoint_verified(true);
+        assert_eq!(db.fee_recipient_at(owner, 24).unwrap(), Some(recipient));
+        let mut conn = db.connection().unwrap();
+        assert_eq!(get_metadata_max_operator_id_seen(&conn), Some(7));
+
+        // The older binary has no V5 migration, even though it recognizes V4.
+        let err = public_v4.run(&mut *conn).unwrap_err();
+        assert!(
+            matches!(err.kind(), refinery::error::Kind::MissingVersion(m)
+            if m.version() == REGISTRATION_SCHEDULE_MIGRATION_VERSION)
+        );
+        assert_eq!(
+            get_applied_migration_versions(&conn),
+            CURRENT_SCHEMA_MIGRATIONS
+        );
+    }
+
+    #[test]
+    fn v5_upgrade_keeps_the_registry_cursor_without_starting_recovery() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let v5 =
+            refinery::Runner::new(&migrations_through(REGISTRATION_SCHEDULE_MIGRATION_VERSION));
+        v5.run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO metadata (domain_type, network_name, block_number, registration_covered_block,
+             registration_fork_epoch) VALUES (0, ?1, ?2, ?2, 2)",
+            params![TEST_NETWORK_1, SEEDED_BLOCK_NUMBER],
+        ).unwrap();
+        drop(conn);
+
+        let db =
+            NetworkDatabase::new(&path, &generators::pubkey::random_rsa(), TEST_NETWORK_1).unwrap();
+        assert_eq!(
+            db.registry_progress().unwrap(),
+            (
+                SEEDED_BLOCK_NUMBER,
+                Some(crate::RegistryForkSchedule {
+                    epoch: Some(2),
+                    covered_block: SEEDED_BLOCK_NUMBER
+                })
+            )
+        );
+        assert_eq!(db.registry_recovery_target().unwrap(), None);
+        let err = v5.run(&mut *db.connection().unwrap()).unwrap_err();
+        assert!(
+            matches!(err.kind(), refinery::error::Kind::MissingVersion(m)
+            if m.version() == REGISTRY_RECOVERY_TARGET_MIGRATION_VERSION)
+        );
+    }
+
+    #[test]
+    fn old_private_v4_is_rejected_without_altering_registration_history() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let mut old_private = migrations_through(SHARE_KEY_INDEX_MIGRATION_VERSION);
+        old_private.push(
+            refinery::Migration::unapplied(
+                "V4__registration_fork_schedule",
+                include_str!("../migrations/V5__registration_fork_schedule.sql"),
+            )
+            .unwrap(),
+        );
+        refinery::Runner::new(&old_private).run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO metadata (schema_version, domain_type, block_number, network_name, registration_fork_epoch, registration_covered_block)
+             VALUES (4, 0, ?1, ?2, 2, ?1)",
+            params![SEEDED_BLOCK_NUMBER, TEST_NETWORK_1],
+        ).unwrap();
+        drop(conn);
+
+        let err = schema::ensure_up_to_date(&path, TEST_NETWORK_1).unwrap_err();
+        assert!(matches!(err, DatabaseError::MigrationError(ref msg)
+            if msg.contains("V4__registration_fork_schedule") && msg.contains("V4__proposer_preference_fee_history")));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(get_applied_migration_versions(&conn), [1, 2, 3, 4]);
+        let progress: (u64, u64, u64) = conn.query_row(
+            "SELECT block_number, registration_fork_epoch, registration_covered_block FROM metadata",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(progress, (SEEDED_BLOCK_NUMBER, 2, SEEDED_BLOCK_NUMBER));
+    }
+
+    fn migrations_through(version: i32) -> Vec<refinery::Migration> {
+        schema::migrations::runner()
+            .get_migrations()
+            .iter()
+            .filter(|migration| migration.version() <= version)
+            .cloned()
+            .collect()
+    }
+
+    #[test]
     fn test_new_database_creation() {
         // Arrange: create a fresh database path.
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -185,6 +326,18 @@ mod tests {
         assert_eq!(metadata.network_name, TEST_NETWORK_1);
         assert_eq!(metadata.block_number, SEEDED_BLOCK_NUMBER);
         assert_eq!(get_metadata_max_operator_id_seen(&conn), None);
+        let schedule: (Option<u64>, Option<u64>) = conn
+            .query_row(
+                "SELECT registration_fork_epoch, registration_covered_block FROM metadata",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            schedule,
+            (None, None),
+            "adopted history must remain unmarked"
+        );
         assert_eq!(
             get_applied_migration_versions(&conn),
             CURRENT_SCHEMA_MIGRATIONS
@@ -390,7 +543,7 @@ mod tests {
         let mut pending = PendingStateUpdates::default();
 
         // Act: update the processed block through the normal transaction path.
-        db.processed_block_tx(new_block, &tx, &mut pending)
+        db.processed_block_tx(new_block, None, &tx, &mut pending)
             .expect("Failed to update block");
         commit_and_publish(&db, tx, pending);
 

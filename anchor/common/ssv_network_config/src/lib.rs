@@ -68,6 +68,8 @@ pub struct SsvNetworkConfig {
     pub ssv_boot_nodes: Option<Vec<Enr<CombinedKey>>>,
     pub ssv_contract: Address,
     pub ssv_contract_block: u64,
+    /// SSV Glamsterdam fork epoch. This is a separate value from the beacon fork epoch.
+    pub glamsterdam_epoch: Option<u64>,
     pub fork_schedule: ForkSchedule,
     /// SSV defaults for Gloas proposer preferences, indexed by proposal epoch.
     pub gas_limit_schedule: GasLimitSchedule,
@@ -107,6 +109,11 @@ impl SsvNetworkConfig {
             ssv_contract_block: block
                 .parse()
                 .map_err(|_| "Unable to parse built-in block!")?,
+            glamsterdam_epoch: match name {
+                "hoodi" => Some(143_616),
+                "sepolia" => Some(353_024),
+                _ => None,
+            },
             fork_schedule,
             gas_limit_schedule,
             network_name: SsvNetworkName::from(name),
@@ -146,6 +153,18 @@ impl SsvNetworkConfig {
             ForkSchedule::new(Fork::Alan, ssv_domain_type, &network_name)
         };
 
+        let epoch_path = base_dir.join("glamsterdam_epoch.txt");
+        let glamsterdam_epoch = match std::fs::read_to_string(&epoch_path) {
+            Ok(value) => Some(
+                value
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("Invalid {epoch_path:?}: {e}"))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Unable to read {epoch_path:?}: {e}")),
+        };
+
         // Load eth2 network config
         let eth2_network = Self::load_eth2_network_config(&base_dir)?;
         let gas_limit_schedule_path = base_dir.join(GAS_LIMIT_SCHEDULE_FILE);
@@ -172,6 +191,7 @@ impl SsvNetworkConfig {
             ssv_contract: read(&base_dir.join("ssv_contract_address.txt"))?,
             ssv_contract_block: read(&base_dir.join("ssv_contract_block.txt"))?,
             eth2_network,
+            glamsterdam_epoch,
             fork_schedule,
             gas_limit_schedule,
             network_name: SsvNetworkName::from(network_name),
@@ -458,6 +478,33 @@ mod tests {
     }
 
     // ==================== Config loading tests ====================
+
+    #[test]
+    fn named_networks_select_the_ssv_glamsterdam_epoch() {
+        for (network, expected) in [
+            (HOODI, Some(143_616)),
+            (SEPOLIA, Some(353_024)),
+            (MAINNET, None),
+            (HOLESKY, None),
+        ] {
+            let config = SsvNetworkConfig::constant(network).unwrap().unwrap();
+            assert_eq!(config.glamsterdam_epoch, expected, "{network}");
+        }
+    }
+
+    #[test]
+    fn glamsterdam_epoch_is_optional() {
+        let dir = create_test_config_dir(None);
+        let load = || SsvNetworkConfig::load(dir.path().to_owned());
+        assert_eq!(load().unwrap().glamsterdam_epoch, None);
+        let path = dir.path().join("glamsterdam_epoch.txt");
+        for epoch in [0, 14] {
+            std::fs::write(&path, format!("{epoch}\n")).unwrap();
+            assert_eq!(load().unwrap().glamsterdam_epoch, Some(epoch));
+        }
+        std::fs::write(path, "invalid").unwrap();
+        assert!(load().is_err());
+    }
 
     #[test]
     fn test_load_parses_fork_schedule_with_domain_types() {

@@ -142,6 +142,13 @@ enum PubkeyOrId {
     Id(OperatorId),
 }
 
+/// Schedule used to process registry history through `covered_block` (inclusive).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegistryForkSchedule {
+    pub epoch: Option<u64>,
+    pub covered_block: u64,
+}
+
 /// Top level NetworkDatabase that contains in memory storage for quick access
 /// to relevant information and a connection to the database
 #[derive(Debug)]
@@ -245,15 +252,106 @@ impl NetworkDatabase {
             .map_err(DatabaseError::from)
     }
 
-    /// Update the last processed block number in the database transaction.
+    /// Read the registry cursor and its schedule coverage from a single snapshot.
+    pub fn registry_progress(&self) -> Result<(u64, Option<RegistryForkSchedule>), DatabaseError> {
+        let conn = self.connection()?;
+        conn.query_row(sql_operations::GET_REGISTRY_PROGRESS, [], |row| {
+            let epoch = row.get(1)?;
+            let covered_block: Option<u64> = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                covered_block.map(|covered_block| RegistryForkSchedule {
+                    epoch,
+                    covered_block,
+                }),
+            ))
+        })
+        .map_err(DatabaseError::from)
+    }
+
+    /// Record a compatible schedule after checking all previously processed blocks at startup.
+    pub fn record_registry_schedule(
+        &self,
+        schedule: RegistryForkSchedule,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.connection()?;
+        let updated = conn.execute(
+            sql_operations::RECORD_REGISTRY_SCHEDULE,
+            params![schedule.epoch, schedule.covered_block],
+        )?;
+        if updated != 1 {
+            return Err(DatabaseError::SQLError(
+                "registry cursor changed while checking its fork schedule".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reset registry-derived state before starting any consumers. Keep the independent fee
+    /// history and its verified-through checkpoint so its syncer can resume normally.
+    pub fn reset_registry(
+        &self,
+        last: u64,
+        stored: Option<RegistryForkSchedule>,
+        configured_epoch: Option<u64>,
+    ) -> Result<(), DatabaseError> {
+        {
+            let mut conn = self.connection()?;
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM shares;
+                 DELETE FROM validators;
+                 DELETE FROM cluster_members;
+                 DELETE FROM clusters;
+                 DELETE FROM operators;
+                 DELETE FROM skipped_operator_adds;
+                 DELETE FROM owners;",
+            )?;
+            let updated = tx.execute(
+                "UPDATE metadata SET block_number = 0, max_operator_id_seen = 0,
+                     registry_recovery_target = MAX(COALESCE(registry_recovery_target, 0), ?2),
+                     registration_covered_block = 0, registration_fork_epoch = ?1
+                 WHERE block_number = ?2 AND registration_covered_block IS ?3
+                     AND (registration_covered_block IS NULL OR registration_fork_epoch IS ?4)",
+                params![
+                    configured_epoch,
+                    last,
+                    stored.map(|schedule| schedule.covered_block),
+                    stored.and_then(|schedule| schedule.epoch)
+                ],
+            )?;
+            if updated != 1 {
+                return Err(DatabaseError::SQLError(
+                    "registry progress changed while checking its fork schedule".into(),
+                ));
+            }
+            tx.commit()?;
+        }
+        // Release the sole pooled connection before reloading through the normal startup path.
+        let state = NetworkState::new_with_state(&self.conn_pool, &self.operator)?;
+        self.state.send_replace(state);
+        Ok(())
+    }
+
+    /// The pre-reset cursor that must be rebuilt before the registry is ready for duties.
+    pub fn registry_recovery_target(&self) -> Result<Option<u64>, DatabaseError> {
+        self.connection()?
+            .query_row("SELECT registry_recovery_target FROM metadata", [], |row| {
+                row.get(0)
+            })
+            .map_err(DatabaseError::from)
+    }
+
+    /// Commit the cursor and the schedule used for this block in the same transaction.
     pub fn processed_block_tx(
         &self,
         block_number: u64,
+        fork_epoch: Option<u64>,
         tx: &Transaction<'_>,
         state_updates: &mut PendingStateUpdates,
     ) -> Result<(), DatabaseError> {
         tx.prepare_cached(sql_operations::UPDATE_BLOCK_NUMBER)?
-            .execute(params![block_number])?;
+            .execute(params![block_number, fork_epoch])?;
         state_updates.set_last_processed_block(block_number);
         Ok(())
     }

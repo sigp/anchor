@@ -1,6 +1,7 @@
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU16,
+    time::Duration,
 };
 
 use discv5::Enr;
@@ -82,6 +83,11 @@ pub struct Config {
 
     /// Attempt to construct external port mappings with UPnP.
     pub upnp_enabled: bool,
+
+    /// When gossip message IDs switch from v1 to the topic-bound v2 form, as a duration since
+    /// the UNIX epoch. `None` keeps v1. The client derives it from the SSV Glamsterdam fork
+    /// epoch of the network once the genesis time is known.
+    pub gossip_message_id_v2_activation: Option<Duration>,
 }
 
 impl Config {
@@ -113,6 +119,7 @@ impl Config {
             disable_quic_support: false,
             subscribe_all_subnets: false,
             upnp_enabled: true,
+            gossip_message_id_v2_activation: None,
         }
     }
 }

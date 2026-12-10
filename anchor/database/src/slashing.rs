@@ -20,11 +20,12 @@ use slashing_protection::SlashingDatabase;
 /// (check_and_insert_block_proposal, check_and_insert_attestation, pruning, etc.)
 /// can be added when needed for other crates.
 pub trait SlashingProtection: Send + Sync {
-    /// Register a new validator in the slashing protection database.
+    /// Register a validator in the slashing protection database. Historical replay must
+    /// preserve the enabled or disabled status of validators already registered.
     ///
     /// This must be called before the validator can sign any blocks or attestations.
     /// Returns an error if registration fails.
-    fn register_validator(&self, public_key: PublicKeyBytes) -> Result<(), String>;
+    fn register_validator(&self, public_key: PublicKeyBytes, live: bool) -> Result<(), String>;
 }
 
 /// Wrapper implementation for Lighthouse's SlashingDatabase.
@@ -32,9 +33,21 @@ pub trait SlashingProtection: Send + Sync {
 /// This implementation uses SQLite for slashing protection data, which can be either
 /// file-based (persistent) or in-memory depending on how the SlashingDatabase was created.
 impl SlashingProtection for SlashingDatabase {
-    fn register_validator(&self, public_key: PublicKeyBytes) -> Result<(), String> {
-        SlashingDatabase::register_validator(self, public_key)
-            .map_err(|e| format!("Failed to register validator: {e:?}"))
+    fn register_validator(&self, public_key: PublicKeyBytes, live: bool) -> Result<(), String> {
+        let result = if live {
+            SlashingDatabase::register_validator(self, public_key)
+        } else {
+            self.with_transaction(|tx| {
+                if self
+                    .get_validator_id_with_status(tx, &public_key)?
+                    .is_none()
+                {
+                    self.register_validators_in_txn(std::iter::once(&public_key), tx)?;
+                }
+                Ok(())
+            })
+        };
+        result.map_err(|e| format!("Failed to register validator: {e:?}"))
     }
 }
 
@@ -56,7 +69,7 @@ impl NoOpSlashingProtection {
 
 #[cfg(feature = "test-utils")]
 impl SlashingProtection for NoOpSlashingProtection {
-    fn register_validator(&self, _public_key: PublicKeyBytes) -> Result<(), String> {
+    fn register_validator(&self, _public_key: PublicKeyBytes, _live: bool) -> Result<(), String> {
         Ok(())
     }
 }

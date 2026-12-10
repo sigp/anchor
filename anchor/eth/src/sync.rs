@@ -31,7 +31,11 @@ use crate::{
     fee_recipient_sync::FeeRecipientSyncer,
     generated::SSVContract,
     index_sync, metrics,
-    util::{fee_history_http_providers, http_with_timeout_and_fallback},
+    registration_lookup::{
+        RPC_TIMEOUT, RegistrationLookup, activation_time, has_registration, timestamp_by_number,
+    },
+    registry_schedule::ensure_registry_schedule,
+    util::{fee_history_http_providers, http_for_registry},
     voluntary_exit_processor::ExitTx,
 };
 
@@ -139,6 +143,9 @@ pub const SYNC_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
 // TODO: allow specification of multiple URLs
 #[derive(Debug)]
 pub struct Config {
+    pub chain_id: u64,
+    pub genesis_time: u64,
+    pub epoch_duration: Duration,
     pub http_urls: Vec<SensitiveUrl>,
     pub ws_url: SensitiveUrl,
     pub network: SsvNetworkConfig,
@@ -151,12 +158,15 @@ pub struct Config {
 pub struct SsvEventSyncer {
     /// Http client connected to the L1 to fetch historical SSV event information
     rpc_client: RootProvider,
+    block_time_sources: Vec<RootProvider>,
     /// Websocket client connected to L1 to stream live SSV event information
     ws_client: RootProvider,
     /// Websocket connection url
     ws_url: String,
+    expected_chain_id: Option<u64>,
     /// Event processor for logs
     event_processor: EventProcessor,
+    registration_lookup: RegistrationLookup,
     /// The network the node is connected to
     network: SsvNetworkConfig,
     /// Current sync status
@@ -176,8 +186,39 @@ impl SsvEventSyncer {
         info!("Creating new SSV Event Syncer");
 
         // Construct the rpc provider
-        let rpc_client = http_with_timeout_and_fallback(&config.http_urls);
-        debug!("Created rpc client");
+
+        let epoch = config.network.glamsterdam_epoch;
+        let start_time = |epoch| activation_time(config.genesis_time, config.epoch_duration, epoch);
+        let activation = epoch
+            .map(|epoch| {
+                start_time(epoch).ok_or_else(|| {
+                    ExecutionError::SyncError(format!("Invalid Glamsterdam epoch {epoch}"))
+                })
+            })
+            .transpose()?;
+        // Removing a schedule can trigger a reset. On a subsequent restart both epochs
+        // can be unset, but the outstanding recovery must still use the configured chain.
+        let (last, stored) = db
+            .registry_progress()
+            .map_err(|error| ExecutionError::Database(error.to_string()))?;
+        let previous_epoch = stored
+            .filter(|schedule| last.min(schedule.covered_block) > 0)
+            .and_then(|schedule| schedule.epoch);
+        let verify_chain = epoch.is_some()
+            || previous_epoch.is_some()
+            || db
+                .registry_recovery_target()
+                .map_err(|error| ExecutionError::Database(error.to_string()))?
+                .is_some();
+        let expected_chain_id = verify_chain.then_some(config.chain_id);
+        if expected_chain_id == Some(0) {
+            return Err(ExecutionError::SyncError(
+                "Registry schedule verification and recovery require an execution chain ID".into(),
+            ));
+        }
+        let (rpc_client, block_time_sources) =
+            http_for_registry(&config.http_urls, expected_chain_id);
+        Self::check_chain_id(&rpc_client, expected_chain_id).await?;
 
         // Construct Websocket Provider
         let ws = WsConnect::new(config.ws_url.expose_full().as_str());
@@ -187,10 +228,27 @@ impl SsvEventSyncer {
             .map_err(|e| {
                 ExecutionError::SyncError(format!("Failed to bind to WS: {}, {}", config.ws_url, e))
             })?;
+        Self::check_chain_id(&ws_client, expected_chain_id).await?;
         debug!("Created ws client");
 
         // Construct an EventProcessor with access to the DB
-        let event_processor = EventProcessor::new(
+        ensure_registry_schedule(
+            &db,
+            (last, stored),
+            config.network.ssv_contract_block,
+            epoch,
+            |epoch, timestamp| start_time(epoch).is_some_and(|start| timestamp >= start),
+            |number| timestamp_by_number(&block_time_sources, number),
+        )
+        .await?;
+        info!(
+            scheduled = epoch.is_some(),
+            glamsterdam_epoch = epoch,
+            activation_timestamp = activation,
+            configured_chain_id = config.chain_id,
+            "Using registration proof schedule"
+        );
+        let mut event_processor = EventProcessor::new(
             db.clone(),
             Mode::Node {
                 index_sync_tx,
@@ -198,16 +256,44 @@ impl SsvEventSyncer {
                 slashing_protection,
             },
         );
+        if let Some(epoch) = epoch {
+            event_processor = event_processor.with_registration_fork(
+                epoch,
+                config.chain_id,
+                config.network.ssv_contract,
+            );
+        }
         debug!("Created event processor - done");
 
         Ok(Self {
             rpc_client,
             ws_client,
+            block_time_sources,
+            expected_chain_id,
             ws_url: config.ws_url.expose_full().clone().into(),
             event_processor,
+            registration_lookup: RegistrationLookup::new(activation),
             network: config.network,
             is_synced: watch::channel(false).0,
         })
+    }
+
+    async fn check_chain_id(
+        provider: &RootProvider,
+        expected: Option<u64>,
+    ) -> Result<(), ExecutionError> {
+        if let Some(expected) = expected {
+            let actual = timeout(RPC_TIMEOUT, provider.get_chain_id())
+                .await
+                .map_err(|_| ExecutionError::RpcError("Timed out checking EL chain ID".into()))?
+                .map_err(|e| ExecutionError::RpcError(format!("Checking EL chain ID: {e}")))?;
+            if actual != expected {
+                return Err(ExecutionError::SyncError(format!(
+                    "EL chain ID {actual} differs from configured chain ID {expected}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Create a new event syncer for a keysplit sync
@@ -231,8 +317,11 @@ impl SsvEventSyncer {
             rpc_client,
             ws_client,
             ws_url,
+            block_time_sources: Vec::new(),
+            expected_chain_id: None,
             event_processor,
             network,
+            registration_lookup: RegistrationLookup::default(),
             is_synced: watch::channel(false).0,
         }
     }
@@ -272,7 +361,7 @@ impl SsvEventSyncer {
         http_urls: &[SensitiveUrl],
     ) -> impl Future<Output = ()> + Send + 'static {
         FeeRecipientSyncer {
-            providers: fee_history_http_providers(http_urls),
+            providers: fee_history_http_providers(http_urls, self.expected_chain_id),
             db: self.event_processor.db.clone(),
             contract: self.network.ssv_contract,
             deployment_block: self.network.ssv_contract_block,
@@ -342,8 +431,24 @@ impl SsvEventSyncer {
         loop {
             let ws = WsConnect::new(&self.ws_url);
             if let Ok(ws_client) = ProviderBuilder::default().connect_ws(ws).await {
-                self.ws_client = ws_client;
-                break;
+                match Self::check_chain_id(&ws_client, self.expected_chain_id).await {
+                    Ok(()) => {
+                        self.ws_client = ws_client;
+                        break;
+                    }
+                    Err(err) => {
+                        // A mismatch describes only the chain IDs. Transport errors may contain
+                        // credentials from an endpoint URL.
+                        let reason = match &err {
+                            ExecutionError::SyncError(mismatch) => mismatch.as_str(),
+                            _ => "Could not retrieve the execution chain ID",
+                        };
+                        warn!(
+                            expected_chain_id = self.expected_chain_id,
+                            reason, "WebSocket reconnect failed chain ID verification"
+                        );
+                    }
+                }
             }
             // unsuccessful, backoff
             self.apply_backoff(&mut retry_count, &mut current_backoff_ms)
@@ -405,7 +510,7 @@ impl SsvEventSyncer {
         level = "debug"
     )]
     async fn historical_sync(
-        &self,
+        &mut self,
         contract_address: Address,
         deployment_block: u64,
         events: &[&str],
@@ -413,6 +518,11 @@ impl SsvEventSyncer {
         // Start from the contract deployment block or the last block that has been processed
         let last_processed_block = self.event_processor.db.state().get_last_processed_block();
         let mut start_block = std::cmp::max(deployment_block, last_processed_block + 1);
+        let recovery_target = self
+            .event_processor
+            .db
+            .registry_recovery_target()
+            .map_err(|error| ExecutionError::Database(error.to_string()))?;
 
         loop {
             match self.rpc_client.syncing().await {
@@ -436,22 +546,39 @@ impl SsvEventSyncer {
             })?;
             metrics::set_gauge(&metrics::EXECUTION_CURRENT_BLOCK, current_block as i64);
 
-            // Basic verification
-            if current_block < FOLLOW_DISTANCE {
-                debug!("Current block less than follow distance, breaking");
+            let pending_target = recovery_target.filter(|&target| {
+                self.event_processor.db.state().get_last_processed_block() < target
+            });
+            let Some(end_block) = current_block
+                .checked_sub(FOLLOW_DISTANCE)
+                .filter(|&end| end >= start_block)
+            else {
+                if let Some(target) = pending_target {
+                    debug!(
+                        target,
+                        current_block, "Waiting for EL to cover pre-reset registry cursor"
+                    );
+                    tokio::time::sleep(SYNC_RECHECK_INTERVAL).await;
+                    continue;
+                }
                 break;
-            }
-            let end_block = current_block - FOLLOW_DISTANCE;
-            if end_block < start_block {
-                debug!("End block less than start block, breaking");
-                break;
-            }
+            };
 
-            // Make sure we have blocks to sync
-            if start_block == end_block && start_block - 1 != last_processed_block {
+            // A recovery must also fetch a single remaining deployment or catch-up block.
+            if pending_target.is_none()
+                && start_block == end_block
+                && start_block - 1 != last_processed_block
+            {
                 info!("Synced up to the tip of the chain, breaking");
                 break;
             }
+
+            // Block timestamps increase with the block number, so one boundary gives the
+            // registration rule of every block in this pass.
+            let first_proof_block = self
+                .registration_lookup
+                .resolve(&self.block_time_sources, start_block, end_block)
+                .await?;
 
             struct Batch {
                 logs: Vec<Log>,
@@ -468,20 +595,21 @@ impl SsvEventSyncer {
             // and construct a future to fetch the logs in each range
             let mut pending_batches: VecDeque<_> = (start_block..=end_block)
                 .step_by(BATCH_SIZE as usize)
-                .map(|start| async move {
+                .map(|start| {
                     let (start, end) = (start, min(start + BATCH_SIZE - 1, end_block));
-                    let logs = Self::fetch_logs(
+                    let fetch = Self::fetch_logs(
                         self.rpc_client.clone(),
                         start,
                         end,
                         contract_address,
                         events,
-                    )
-                    .await?;
-                    Result::<Batch, ExecutionError>::Ok(Batch {
-                        logs,
-                        end_block: end,
-                    })
+                    );
+                    async move {
+                        Ok::<_, ExecutionError>(Batch {
+                            logs: fetch.await?,
+                            end_block: end,
+                        })
+                    }
                 })
                 .collect();
 
@@ -513,7 +641,7 @@ impl SsvEventSyncer {
                         Some(batch) = fetching_batches.next() => {
                             // A batch has been fetched, but a processor is running, so store the
                             // batch and do not start another batch yet.
-                            fetched_batches.push_back(batch?);
+                            fetched_batches.push_back(batch);
                             None
                         }
                         result = processor => {
@@ -534,10 +662,11 @@ impl SsvEventSyncer {
                         // No running event processor and no more batches, we are done.
                         break;
                     };
-                    Some(batch?)
+                    Some(batch)
                 };
 
                 if let Some(batch) = batch_to_run {
+                    let batch = batch?;
                     batches_started += 1;
                     if batches_started % LOG_AFTER_BATCHES == 0 {
                         info!(
@@ -549,7 +678,12 @@ impl SsvEventSyncer {
                     let event_processor = self.event_processor.clone();
                     running_processor =
                         Some(spawn_blocking(move || -> Result<(), ExecutionError> {
-                            event_processor.process_logs(batch.logs, false, batch.end_block)?;
+                            event_processor.process_logs_from_fork_block(
+                                batch.logs,
+                                false,
+                                batch.end_block,
+                                first_proof_block,
+                            )?;
 
                             metrics::set_gauge(
                                 &metrics::EXECUTION_HISTORICAL_SYNC_PROGRESS,
@@ -599,7 +733,7 @@ impl SsvEventSyncer {
         to_block: u64,
         deployment_address: Address,
         events: &[&str],
-    ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send {
+    ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send + use<> {
         Self::fetch_logs_with_timeout_policy(
             rpc_client,
             from_block,
@@ -622,7 +756,7 @@ impl SsvEventSyncer {
         deployment_address: Address,
         events: &[&str],
         timeout_policy: LogRequestTimeout,
-    ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send {
+    ) -> impl Future<Output = Result<Vec<Log>, ExecutionError>> + Send + use<> {
         // Setup filter and rpc client
         let filter = Filter::new().address(deployment_address).events(events);
 
@@ -790,8 +924,24 @@ impl SsvEventSyncer {
 
                 let log_count = logs.len();
 
-                self.event_processor
-                    .process_logs(logs, true, relevant_block)?;
+                // Only a registration needs the rule, so other blocks make no request.
+                let first_proof_block = if has_registration(&logs) {
+                    self.registration_lookup
+                        .resolve(
+                            &self.block_time_sources,
+                            last_processed_block + 1,
+                            relevant_block,
+                        )
+                        .await?
+                } else {
+                    None
+                };
+                self.event_processor.process_logs_from_fork_block(
+                    logs,
+                    true,
+                    relevant_block,
+                    first_proof_block,
+                )?;
 
                 info!(
                     log_count,

@@ -23,6 +23,7 @@ prost = "0.14.4"
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 ssv_types = { workspace = true }
 ssz_types = { workspace = true }
 subnet_service = { workspace = true }

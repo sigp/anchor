@@ -4,7 +4,7 @@ mod state_database_tests {
     use types::Address;
 
     use crate::{
-        NetworkDatabase, PendingStateUpdates,
+        NetworkDatabase, PendingStateUpdates, RegistryForkSchedule,
         multi_index::UniqueIndex,
         test_utils::{
             DEFAULT_NUM_OPERATORS, FIRST_OPERATOR_ID, FileTestFixture, InMemoryTestFixture,
@@ -254,7 +254,7 @@ mod state_database_tests {
         let mut pending = PendingStateUpdates::default();
         fixture
             .db
-            .processed_block_tx(10, &tx, &mut pending)
+            .processed_block_tx(10, None, &tx, &mut pending)
             .expect("Failed to update the block number");
         commit_and_publish(&fixture.db, tx, pending);
 
@@ -271,7 +271,7 @@ mod state_database_tests {
         fixture
             .data
             .db
-            .processed_block_tx(10, &tx, &mut pending)
+            .processed_block_tx(10, None, &tx, &mut pending)
             .expect("Failed to update the block number");
         commit_and_publish(&fixture.data.db, tx, pending);
 
@@ -296,7 +296,7 @@ mod state_database_tests {
 
         fixture
             .db
-            .processed_block_tx(42, &tx, &mut pending)
+            .processed_block_tx(42, None, &tx, &mut pending)
             .expect("Failed to stage block number");
 
         let staged_block: u64 = tx
@@ -334,6 +334,73 @@ mod state_database_tests {
             .bump_and_get_nonce_tx(&owner, &tx, &mut pending)
             .expect("Failed in increment nonce");
         assert_eq!(nonce, 1);
+    }
+
+    /// A failed block must leave the previous schedule and cursor together on disk.
+    #[test]
+    fn rolled_back_block_preserves_schedule_and_cursor() {
+        let fixture = InMemoryTestFixture::new_empty();
+        let db = &fixture.db;
+        {
+            let mut conn = db.connection().unwrap();
+            let mut pending = PendingStateUpdates::default();
+            let tx = conn.transaction().unwrap();
+            db.processed_block_tx(10, Some(2), &tx, &mut pending)
+                .unwrap();
+            commit_and_publish(db, tx, pending);
+
+            let mut pending = PendingStateUpdates::default();
+            let tx = conn.transaction().unwrap();
+            db.processed_block_tx(20, None, &tx, &mut pending).unwrap();
+            tx.rollback().unwrap();
+        }
+        let expected = RegistryForkSchedule {
+            epoch: Some(2),
+            covered_block: 10,
+        };
+        assert_eq!(db.registry_progress().unwrap(), (10, Some(expected)));
+        assert_eq!(db.state().get_last_processed_block(), 10);
+    }
+
+    #[test]
+    fn wrapped_owner_nonce_persists_across_restart() {
+        let fixture = FileTestFixture::new_empty();
+        let owner = Address::random();
+        {
+            let db = &fixture.data.db;
+            let mut conn = db.connection().unwrap();
+            conn.execute(
+                "INSERT INTO owners (owner, nonce) VALUES (?1, ?2)",
+                rusqlite::params![owner.to_string(), u16::MAX - 1],
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut pending = PendingStateUpdates::default();
+            assert_eq!(
+                db.bump_and_get_nonce_tx(&owner, &tx, &mut pending).unwrap(),
+                u16::MAX
+            );
+            commit_and_publish(db, tx, pending);
+        }
+        drop(fixture.data.db);
+        let db = NetworkDatabase::new(&fixture.path, &fixture.data.pubkey, TEST_NETWORK).unwrap();
+        assert_eq!(
+            db.get_nonce_for_owner(owner).unwrap(),
+            Some(u64::from(u16::MAX))
+        );
+        {
+            let mut conn = db.connection().unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut pending = PendingStateUpdates::default();
+            assert_eq!(
+                db.bump_and_get_nonce_tx(&owner, &tx, &mut pending).unwrap(),
+                0
+            );
+            commit_and_publish(&db, tx, pending);
+        }
+        drop(db);
+        let db = NetworkDatabase::new(&fixture.path, &fixture.data.pubkey, TEST_NETWORK).unwrap();
+        assert_eq!(db.get_nonce_for_owner(owner).unwrap(), Some(0));
     }
 
     #[test]

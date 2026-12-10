@@ -153,13 +153,24 @@ pub const SET_INDEX: &str = r#"
 "#;
 
 // Blocks
-pub const UPDATE_BLOCK_NUMBER: &str = r#"UPDATE metadata SET block_number = ?1"#;
+pub const UPDATE_BLOCK_NUMBER: &str = r#"
+    UPDATE metadata SET block_number = ?1, registration_covered_block = ?1, registration_fork_epoch = ?2,
+        registry_recovery_target = CASE WHEN ?1 >= registry_recovery_target THEN NULL ELSE registry_recovery_target END
+"#;
 pub const GET_BLOCK_NUMBER: &str = r#"SELECT block_number FROM metadata"#;
+
+pub const GET_REGISTRY_PROGRESS: &str = r#"
+    SELECT block_number, registration_fork_epoch, registration_covered_block FROM metadata
+"#;
+pub const RECORD_REGISTRY_SCHEDULE: &str = r#"
+    UPDATE metadata SET registration_fork_epoch = ?1, registration_covered_block = ?2
+    WHERE block_number = ?2
+"#;
 
 // Nonce
 pub const GET_ALL_NONCES: &str = r#"SELECT owner, nonce FROM owners"#;
 pub const GET_NONCE: &str = r#"SELECT nonce FROM owners WHERE owner = ?1"#;
 pub const BUMP_NONCE: &str = r#"
     INSERT INTO owners (owner, nonce) VALUES (?1, 0)
-    ON CONFLICT (owner) DO UPDATE SET nonce = COALESCE(nonce + 1, 0)
+    ON CONFLICT (owner) DO UPDATE SET nonce = COALESCE((nonce + 1) % 65536, 0)
 "#;
