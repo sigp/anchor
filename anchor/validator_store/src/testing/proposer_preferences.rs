@@ -98,14 +98,6 @@ async fn proposer_preferences_wait_for_fee_history_without_gating_preparation() 
     );
 }
 
-fn fee_checkpoint(block_number: u64, block_timestamp: u64) -> FeeRecipientCheckpoint {
-    FeeRecipientCheckpoint {
-        block_number,
-        block_hash: [block_number as u8; 32],
-        block_timestamp,
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn proposer_preferences_rechecks_fee_after_collection_and_bounds_late_retries() {
     for late_retry in [false, true] {

@@ -23,10 +23,10 @@ use typenum::{
     Pow, Prod, Sum, U2, U3, U4, U5, U11, U13, U23, U56, U64, U131, U308, U700, U852, U1000, U10000,
 };
 use types::{
-    AggregateAndProof, AggregateAndProofBase, AggregateAndProofElectra, AggregateAndProofGloas,
-    Attestation, AttestationBase, AttestationData, AttestationElectra, AttestationGloas,
-    BeaconBlock, BeaconBlockGloas, BlindedBeaconBlock, ChainSpec, Checkpoint, CommitteeIndex,
-    Domain, EthSpec, ForkName, Hash256, Slot, SyncCommitteeContribution,
+    Address, AggregateAndProof, AggregateAndProofBase, AggregateAndProofElectra,
+    AggregateAndProofGloas, Attestation, AttestationBase, AttestationData, AttestationElectra,
+    AttestationGloas, BeaconBlockGloas, BeaconBlockRef, BlindedBeaconBlock, ChainSpec, Checkpoint,
+    CommitteeIndex, Domain, EthSpec, ForkName, Hash256, Slot, SyncCommitteeContribution,
 };
 
 use crate::{CommitteeId, ValidatorIndex, message::*, partial_sig::PartialSignatureKind};
@@ -51,6 +51,11 @@ pub trait QbftData: Debug + Clone + Encode + Decode {
 
 pub trait QbftDataValidator<D: QbftData>: Send + Sync {
     fn validate(&self, value: &D, start_value: &D) -> bool;
+
+    /// Recheck time-dependent eligibility before a later-round leader broadcasts its own seed.
+    fn can_repropose_start_value(&self, _start_value: &D) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -313,7 +318,34 @@ impl<E: EthSpec> GloasProposalData<E> {
     }
 }
 
+/// Reason an external Gloas bid cannot be validated against proposer preferences.
+#[derive(Clone, Debug, Error)]
+pub enum BidFeeRecipientError {
+    #[error("proposer preference fee recipient is unavailable at the cutoff")]
+    Unavailable,
+    #[error("external bid pays {got}, expected the proposer preference fee recipient {expected}")]
+    Mismatch { expected: Address, got: Address },
+}
+
+/// Self-build does not pay a builder bid. Every external bid, including a zero-value
+/// bid with an execution payment, must name the fee recipient in proposer preferences.
+pub fn validate_bid_fee_recipient(
+    builder_index: u64,
+    got: Address,
+    fee_recipient: impl FnOnce() -> Option<Address>,
+) -> Result<(), BidFeeRecipientError> {
+    if builder_index == types::consts::gloas::BUILDER_INDEX_SELF_BUILD {
+        return Ok(());
+    }
+    let expected = fee_recipient().ok_or(BidFeeRecipientError::Unavailable)?;
+    if got != expected {
+        return Err(BidFeeRecipientError::Mismatch { expected, got });
+    }
+    Ok(())
+}
+
 pub struct ProposerConsensusDataValidator<E: EthSpec> {
+    fee_recipient: Box<dyn Fn() -> Option<Address> + Send + Sync>,
     slashing_database: Arc<SlashingDatabase>,
     disable_slashing_protection: bool,
     spec: Arc<ChainSpec>,
@@ -323,6 +355,25 @@ pub struct ProposerConsensusDataValidator<E: EthSpec> {
 }
 
 impl<E: EthSpec> QbftDataValidator<ProposerConsensusData> for ProposerConsensusDataValidator<E> {
+    fn can_repropose_start_value(&self, start_value: &ProposerConsensusData) -> bool {
+        if start_value.duty.r#type != BEACON_ROLE_PROPOSER
+            || ForkName::from(start_value.version) != ForkName::Gloas
+        {
+            return true;
+        }
+        start_value
+            .decode_gloas_proposal::<E>()
+            .is_ok_and(|proposal| {
+                let bid = &proposal.block.body.signed_execution_payload_bid.message;
+                validate_bid_fee_recipient(
+                    bid.builder_index,
+                    bid.fee_recipient,
+                    &self.fee_recipient,
+                )
+                .is_ok()
+            })
+    }
+
     fn validate(&self, value: &ProposerConsensusData, our_value: &ProposerConsensusData) -> bool {
         match self.do_validation(value, our_value) {
             Ok(_) => true,
@@ -341,8 +392,10 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
         spec: Arc<ChainSpec>,
         validator_pubkey: PublicKeyBytes,
         genesis_validators_root: Hash256,
+        fee_recipient: impl Fn() -> Option<Address> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            fee_recipient: Box::new(fee_recipient),
             slashing_database,
             disable_slashing_protection,
             spec,
@@ -467,13 +520,12 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
 
         // Gloas commits to both the block and payload root. Earlier forks retain their
         // blinded-first decoding, including the full-contents fallback.
-        let (header, bid_fields) = if fork >= ForkName::Gloas {
+        let (header, bid) = if fork >= ForkName::Gloas {
             let proposal = value.decode_gloas_proposal::<E>()?;
-            let bid = &proposal.block.body.signed_execution_payload_bid.message;
-            let bid_fields = (bid.slot, bid.parent_block_root);
+            let header = BeaconBlockRef::Gloas(&proposal.block).block_header();
             (
-                BeaconBlock::Gloas(proposal.block).block_header(),
-                Some(bid_fields),
+                header,
+                Some(proposal.block.body.signed_execution_payload_bid.message),
             )
         } else {
             let header = value
@@ -511,19 +563,20 @@ impl<E: EthSpec> ProposerConsensusDataValidator<E> {
         }
 
         // The beacon chain rejects bids for a different slot or beacon parent.
-        if let Some((bid_slot, bid_parent_root)) = bid_fields {
-            if bid_slot != header.slot {
+        if let Some(bid) = bid {
+            if bid.slot != header.slot {
                 return Err(DataValidationError::BidSlotMismatch {
                     expected: header.slot,
-                    got: bid_slot,
+                    got: bid.slot,
                 });
             }
-            if bid_parent_root != header.parent_root {
+            if bid.parent_block_root != header.parent_root {
                 return Err(DataValidationError::BidParentRootMismatch {
                     expected: header.parent_root,
-                    got: bid_parent_root,
+                    got: bid.parent_block_root,
                 });
             }
+            validate_bid_fee_recipient(bid.builder_index, bid.fee_recipient, &self.fee_recipient)?;
         }
 
         if !self.disable_slashing_protection {
@@ -582,6 +635,8 @@ pub enum DataValidationError {
     BidSlotMismatch { expected: Slot, got: Slot },
     #[error("wrong Gloas bid parent block root: expected {expected}, got {got}")]
     BidParentRootMismatch { expected: Hash256, got: Hash256 },
+    #[error(transparent)]
+    BidFeeRecipient(#[from] BidFeeRecipientError),
     #[error("Block proposal would be slashable: {0}")]
     SlashableBlockProposal(NotSafe),
 }
@@ -1660,8 +1715,9 @@ mod tests {
     use ssz::ProgressiveBitList;
     use ssz_types::{BitList, BitVector};
     use types::{
-        BeaconBlockDeneb, BeaconBlockGloas, Checkpoint, EmptyBlock, Epoch, MainnetEthSpec,
-        SignedRoot, SyncCommitteeContribution, test_utils::generate_deterministic_keypair,
+        BeaconBlock, BeaconBlockDeneb, BeaconBlockGloas, Checkpoint, EmptyBlock, Epoch,
+        MainnetEthSpec, SignedRoot, SyncCommitteeContribution,
+        test_utils::generate_deterministic_keypair,
     };
 
     use super::*;
@@ -3472,6 +3528,7 @@ mod tests {
             spec,
             PublicKeyBytes::empty(),
             Hash256::zero(),
+            || Some(types::Address::ZERO),
         );
         (dir, validator)
     }
@@ -3947,7 +4004,8 @@ mod tests {
         our_value.duty.validator_index = ValidatorIndex(1);
         let value = our_value.clone();
 
-        let (_dir, validator) = test_block_proposal_validator(Arc::new(spec), true);
+        let (_dir, mut validator) = test_block_proposal_validator(Arc::new(spec), true);
+        validator.fee_recipient = Box::new(|| panic!("pre-Gloas bids have no cutoff fee check"));
         let result = validator.do_validation(&value, &our_value);
 
         assert!(
@@ -4361,6 +4419,26 @@ mod tests {
         let mut value = aggregator_consensus_data(slot, label, bytes);
         value.duty.validator_index = duty_index;
         value
+    }
+
+    #[test]
+    fn repropose_start_value_skips_fee_lookup_for_deneb_and_gloas_aggregate() {
+        let spec = gloas_scheduled_spec();
+        let deneb = proposer_consensus_data(
+            deneb_era_slot(),
+            ForkName::Deneb,
+            deneb_block_contents_bytes(&spec, deneb_era_slot()),
+        );
+        let aggregate = aggregator_consensus_data(
+            gloas_era_slot(),
+            ForkName::Gloas,
+            gloas_shape_aggregate_and_proof().as_ssz_bytes(),
+        );
+        let (_dir, mut validator) = test_block_proposal_validator(Arc::new(spec), true);
+        validator.fee_recipient =
+            Box::new(|| panic!("these duties do not pay a Gloas builder bid"));
+        assert!(validator.can_repropose_start_value(&deneb));
+        assert!(validator.can_repropose_start_value(&aggregate));
     }
 
     #[test]

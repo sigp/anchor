@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     collections::{HashSet, VecDeque},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use qbft_types::DefaultLeaderFunction;
@@ -96,10 +97,12 @@ impl TestQBFTCommitteeBuilder {
     /// represents a running quorum.
     pub fn run<D>(self, data: D) -> TestQBFTCommittee<D, impl FnMut(UnsignedWrappedQbftMessage)>
     where
-        D: Default + QbftData<Hash = Hash256>,
+        D: Default + QbftData<Hash = Hash256> + 'static,
     {
         init_test_logging();
-        construct_and_run_committee(self.config, data)
+        construct_and_run_committee(self.config, move |_| {
+            (data.clone(), Box::new(NoDataValidation))
+        })
     }
 }
 
@@ -118,7 +121,7 @@ struct TestQBFTCommittee<D: QbftData<Hash = Hash256>, S: FnMut(UnsignedWrappedQb
 /// all created instances.
 fn construct_and_run_committee<D: QbftData<Hash = Hash256>>(
     mut config: ConfigBuilder,
-    validated_data: D,
+    member: impl Fn(OperatorId) -> (D, Box<dyn QbftDataValidator<D>>),
 ) -> TestQBFTCommittee<D, impl FnMut(UnsignedWrappedQbftMessage)> {
     // The ID of a committee is just an integer in [0,committee_size)
 
@@ -131,10 +134,11 @@ fn construct_and_run_committee<D: QbftData<Hash = Hash256>>(
         let id = OperatorId::from(id as u64);
         // Creates a new instance
         config = config.with_operator_id(id);
+        let (validated_data, validator) = member(id);
         let instance = Qbft::new(
             config.clone().build().expect("test config is valid"),
-            validated_data.clone(),
-            Box::new(NoDataValidation),
+            validated_data,
+            validator,
             MessageId::from([0; 56]),
             move |message| msg_queue.borrow_mut().push_back((id, message)),
         );
@@ -192,6 +196,86 @@ impl<D: QbftData<Hash = Hash256>, S: FnMut(UnsignedWrappedQbftMessage)> TestQBFT
     /// Restart a paused qbft instance. This will simulate it coming back online
     pub fn restart_instance(&mut self, id: &OperatorId) {
         self.active_instances.insert(*id);
+    }
+}
+
+/// Deliver one batch emitted by the instances, leaving their responses queued.
+fn deliver_batch<S: FnMut(UnsignedWrappedQbftMessage)>(
+    committee: &mut TestQBFTCommittee<TestData, S>,
+    kind: QbftMessageType,
+) {
+    let batch = std::mem::take(&mut *committee.msg_queue.borrow_mut());
+    assert!(!batch.is_empty());
+    for (sender, msg) in batch {
+        assert_eq!(msg.qbft_message.qbft_message_type, kind);
+        let signed = convert_unsigned_to_signed(msg, sender);
+        for instance in committee.instances.values_mut() {
+            instance
+                .receive(signed.clone())
+                .expect("valid committee message");
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StartValueCheck(Arc<AtomicBool>);
+
+impl<D: QbftData> QbftDataValidator<D> for StartValueCheck {
+    fn validate(&self, _value: &D, _our_value: &D) -> bool {
+        true
+    }
+
+    fn can_repropose_start_value(&self, _start: &D) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn assert_single_proposal<S: FnMut(UnsignedWrappedQbftMessage)>(
+    committee: &TestQBFTCommittee<TestData, S>,
+    leader: u64,
+    round: u64,
+    value: &TestData,
+) {
+    let queue = committee.msg_queue.borrow();
+    assert_eq!(queue.len(), 1);
+    let (sender, msg) = &queue[0];
+    assert_eq!(*sender, OperatorId(leader));
+    assert_eq!(
+        msg.qbft_message.qbft_message_type,
+        QbftMessageType::Proposal
+    );
+    assert_eq!(msg.qbft_message.round, round);
+    assert_eq!(msg.qbft_message.root, value.hash());
+    assert_eq!(msg.unsigned_message.full_data, value.as_ssz_bytes());
+}
+
+#[test]
+fn repropose_start_value_waits_for_eligibility_in_later_rounds() {
+    let check = StartValueCheck(Arc::new(AtomicBool::new(false)));
+    let config = TestQBFTCommitteeBuilder::default()
+        .config
+        .with_max_rounds(6);
+    let mut committee =
+        construct_and_run_committee(config, |id| (TestData(id.0), Box::new(check.clone())));
+
+    // Round one always uses the locally admitted seed without consulting the retry hook.
+    assert_single_proposal(&committee, 1, 1, &TestData(1));
+    committee.msg_queue.borrow_mut().clear();
+    for round in 2..=6 {
+        // Operator 2 loses eligibility for its first turn as leader and recovers for its next.
+        check.0.store(round == 6, Ordering::Relaxed);
+        for node in committee.instances.values_mut() {
+            node.end_round();
+        }
+        deliver_batch(&mut committee, QbftMessageType::RoundChange);
+        if round < 6 {
+            assert!(
+                committee.msg_queue.borrow().is_empty(),
+                "ineligible local value proposed in round {round}"
+            );
+        } else {
+            assert_single_proposal(&committee, 2, 6, &TestData(2));
+        }
     }
 }
 
@@ -678,6 +762,7 @@ fn gloas_prepared_reproposal_preserves_the_entire_wrapper() {
     assert_ne!(expected_bytes, other.as_ssz_bytes());
     let queue = Rc::new(RefCell::new(VecDeque::new()));
     let mut instances = Vec::new();
+    let check = StartValueCheck(Arc::new(AtomicBool::new(true)));
     for operator in 1..=4u64 {
         let sender = Rc::clone(&queue);
         let config = ConfigBuilder::<DefaultLeaderFunction>::new(
@@ -694,7 +779,7 @@ fn gloas_prepared_reproposal_preserves_the_entire_wrapper() {
             } else {
                 prepared.clone()
             },
-            Box::new(NoDataValidation),
+            Box::new(check.clone()),
             MessageId::from([0; 56]),
             move |message| {
                 sender
@@ -718,6 +803,9 @@ fn gloas_prepared_reproposal_preserves_the_entire_wrapper() {
                 .unwrap();
         }
     }
+    // The new leader cannot repropose its local start value, but the prepared value remains
+    // eligible.
+    check.0.store(false, Ordering::Relaxed);
     for instance in &mut instances {
         assert_eq!(instance.last_prepared_value, Some(prepared.hash()));
         assert!(instance.completed.is_none());

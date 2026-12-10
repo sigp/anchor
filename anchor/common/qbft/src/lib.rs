@@ -517,6 +517,14 @@ where
                     (valid_data.hash, valid_data.data)
                 }
                 RcJustificationOutcome::NoPrepared => {
+                    if self.current_round > Round::default()
+                        && !self
+                            .data_validator
+                            .can_repropose_start_value(&self.valid_start_data.data)
+                    {
+                        debug!(round = *self.current_round, hash = ?self.valid_start_data.hash, "Skipping ineligible local proposal");
+                        return;
+                    }
                     debug!(hash = ?self.valid_start_data.hash, "Current leader proposing initial data");
                     (
                         self.valid_start_data.hash,
