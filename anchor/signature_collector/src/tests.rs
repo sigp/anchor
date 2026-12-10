@@ -69,7 +69,12 @@ fn register_notifier(
     let (notify, receiver) = oneshot::channel();
     assert!(
         state
-            .register_request(Some(notify), THRESHOLD, validator_pubkey, None)
+            .register_request(
+                Some(notify),
+                THRESHOLD,
+                validator_pubkey,
+                PacketPolicy::Unrestricted
+            )
             .is_continue()
     );
     receiver
@@ -591,7 +596,7 @@ async fn register_manager_notifier(
                     .send(CollectorMessage {
                         kind: CollectorMessageKind::RegisterNotifier {
                             notify: Some(notify),
-                            required_companion: None,
+                            registration: NotifierRegistration::Collect(PacketPolicy::Unrestricted),
                             threshold: THRESHOLD,
                             validator_pubkey,
                         },
@@ -2416,12 +2421,7 @@ async fn buffered_bad_shares_are_pruned_and_honest_quorum_retries_immediately() 
     state.add_partial_signature(keys.shares[3].0, keys.shares[3].1.sign(WRONG_ROOT), None);
     state.add_partial_signature(keys.shares[4].0, Signature::empty(), None);
 
-    let (notify, mut receiver) = oneshot::channel();
-    assert!(
-        state
-            .register_request(Some(notify), THRESHOLD, validator_pubkey, None)
-            .is_continue()
-    );
+    let mut receiver = register_notifier(&mut state, validator_pubkey);
     let failure = expect_combination_failure(&state);
     assert!(
         enter_fallback(&mut state, failure, database)
@@ -2494,7 +2494,12 @@ fn malformed_and_conflicting_registrations_exit_before_notifying() {
     let (notify, _) = oneshot::channel();
     assert!(
         malformed_state
-            .register_request(Some(notify), THRESHOLD, malformed, None)
+            .register_request(
+                Some(notify),
+                THRESHOLD,
+                malformed,
+                PacketPolicy::Unrestricted
+            )
             .is_break()
     );
 
@@ -2503,7 +2508,12 @@ fn malformed_and_conflicting_registrations_exit_before_notifying() {
     let (notify, _) = oneshot::channel();
     assert!(
         threshold_state
-            .register_request(Some(notify), THRESHOLD + 1, validator_pubkey, None)
+            .register_request(
+                Some(notify),
+                THRESHOLD + 1,
+                validator_pubkey,
+                PacketPolicy::Unrestricted
+            )
             .is_break()
     );
 
@@ -2518,7 +2528,12 @@ fn malformed_and_conflicting_registrations_exit_before_notifying() {
     let conflicting_pubkey = split_random_master().master.public_key().compress();
     assert!(
         cached_state
-            .register_request(Some(notify), THRESHOLD, conflicting_pubkey, None)
+            .register_request(
+                Some(notify),
+                THRESHOLD,
+                conflicting_pubkey,
+                PacketPolicy::Unrestricted
+            )
             .is_break()
     );
 }
@@ -2601,7 +2616,7 @@ async fn collector_loop_database_failure_closes_notifier_without_caching() {
     let (notify, result_rx) = oneshot::channel();
     send(CollectorMessageKind::RegisterNotifier {
         notify: Some(notify),
-        required_companion: None,
+        registration: NotifierRegistration::Collect(PacketPolicy::Unrestricted),
         threshold: THRESHOLD,
         validator_pubkey,
     });
@@ -2651,7 +2666,7 @@ async fn guard_dropped_before_first_poll_exits_without_processing() {
     let (notify, result_rx) = oneshot::channel();
     send(CollectorMessageKind::RegisterNotifier {
         notify: Some(notify),
-        required_companion: None,
+        registration: NotifierRegistration::Collect(PacketPolicy::Unrestricted),
         threshold: THRESHOLD,
         validator_pubkey,
     });
@@ -2724,7 +2739,7 @@ async fn collector_map_removal_cancels_fallback_wait() {
     let (notify, mut result_rx) = oneshot::channel();
     send(CollectorMessageKind::RegisterNotifier {
         notify: Some(notify),
-        required_companion: None,
+        registration: NotifierRegistration::Collect(PacketPolicy::Unrestricted),
         threshold: THRESHOLD,
         validator_pubkey,
     });
@@ -2949,6 +2964,77 @@ async fn proposer_block_only_packet_finishes_without_creating_envelope_collector
     assert_eq!(packet.messages[0].signing_root, PROPOSER_BLOCK_ROOT);
 }
 
+async fn wait_for_proposer_block(
+    scenario: &BatchScenario,
+) -> Result<Arc<Signature>, CollectionError> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scenario.manager.wait_for_registered_signature(
+            scenario.metadata.clone(),
+            PROPOSER_VALIDATOR_INDEX,
+            scenario.validator_pubkey,
+            PROPOSER_BLOCK_ROOT,
+            None,
+        ),
+    )
+    .await
+    .expect("block waiter should finish")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_early_block_waiter_leaves_registration_to_signing() {
+    let sender = Arc::new(RecordingMessageSender::new(0));
+    let scenario = proposer_scenario(sender.clone());
+    seed_proposer_packets(&scenario, &[PROPOSER_BLOCK_ROOT, WRONG_ROOT]);
+    drain_batch_processor_work(&scenario.manager).await;
+    assert!(
+        scenario
+            .manager
+            .signature_collectors
+            .contains_key(&(PROPOSER_BLOCK_ROOT, PROPOSER_VALIDATOR_INDEX))
+    );
+
+    assert!(matches!(
+        wait_for_proposer_block(&scenario).await,
+        Err(CollectionError::QueueClosedError)
+    ));
+    assert_eq!(sender.attempts(), 0);
+
+    let (block, ()) = tokio::join!(sign_proposer_packet(&scenario, true), async {
+        wait_until(|| sender.attempts() == 1).await;
+        seed_proposer_packets(&scenario, &[PROPOSER_BLOCK_ROOT, PROPOSER_ENVELOPE_ROOT]);
+    });
+    assert_eq!(
+        block.as_ref(),
+        &scenario.validator_master.sign(PROPOSER_BLOCK_ROOT)
+    );
+    assert_eq!(
+        wait_for_proposer_envelope(&scenario).await.as_ref(),
+        &scenario.validator_master.sign(PROPOSER_ENVELOPE_ROOT)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_late_block_waiter_gets_cached_signature_for_both_builds() {
+    for with_envelope in [false, true] {
+        let sender = Arc::new(RecordingMessageSender::new(0));
+        let scenario = proposer_scenario(sender.clone());
+        seed_proposer_packets(&scenario, &[PROPOSER_BLOCK_ROOT]);
+        let block = sign_proposer_packet(&scenario, with_envelope).await;
+
+        let cached = wait_for_proposer_block(&scenario)
+            .await
+            .expect("registered block signature should remain available");
+
+        assert_eq!(cached, block);
+        assert_eq!(
+            cached.as_ref(),
+            &scenario.validator_master.sign(PROPOSER_BLOCK_ROOT)
+        );
+        assert_eq!(sender.attempts(), 1);
+    }
+}
+
 /// Block-only final packets can complete the block before any remote envelope share arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn proposer_block_threshold_does_not_wait_for_envelope_threshold() {
@@ -2974,6 +3060,103 @@ async fn proposer_block_threshold_does_not_wait_for_envelope_threshold() {
     assert_eq!(sender.attempts(), 1);
 }
 
+/// Closing only the inbox lets the collector consume all queued shares before it
+/// drops an unanswered waiter. A signature here means the packet counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_block_rejects_whole_invalid_packet_before_and_after_registration() {
+    for with_envelope in [false, true] {
+        let unexpected = if with_envelope {
+            WRONG_ROOT
+        } else {
+            PROPOSER_ENVELOPE_ROOT
+        };
+        for roots in [
+            [PROPOSER_BLOCK_ROOT, PROPOSER_BLOCK_ROOT],
+            [PROPOSER_BLOCK_ROOT, unexpected],
+            [unexpected, PROPOSER_BLOCK_ROOT],
+        ] {
+            for early in [false, true] {
+                let sender = Arc::new(RecordingMessageSender::new(0));
+                // One signer worker makes the urgent barrier wait for local share injection.
+                let mut scenario = BatchScenario::new_with_max_workers(sender.clone(), 1);
+                scenario.metadata.kind = PartialSignatureKind::PostConsensus;
+                scenario.metadata.role = Role::Proposer;
+                if early {
+                    seed_proposer_packets(&scenario, &roots);
+                    drain_batch_processor_work(&scenario.manager).await;
+                }
+
+                let sign = scenario.manager.sign_proposer_packet(
+                    scenario.metadata.clone(),
+                    scenario.validator_pubkey,
+                    proposer_signing_data(&scenario, PROPOSER_BLOCK_ROOT),
+                    with_envelope.then(|| proposer_signing_data(&scenario, PROPOSER_ENVELOPE_ROOT)),
+                );
+                let close_inbox = async {
+                    wait_until(|| sender.attempts() == 1).await;
+                    if !early {
+                        seed_proposer_packets(&scenario, &roots);
+                    }
+                    drain_batch_processor_work(&scenario.manager).await;
+                    let (_, collector) = scenario
+                        .manager
+                        .signature_collectors
+                        .remove(&(PROPOSER_BLOCK_ROOT, PROPOSER_VALIDATOR_INDEX))
+                        .expect("local signing registers the block");
+                    drop(collector.sender);
+                    collector._lifetime_guard
+                };
+                let (result, _guard) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(sign, close_inbox)
+                })
+                .await
+                .expect("block collector should finish draining");
+                assert!(
+                    matches!(result, Err(CollectionError::QueueClosedError)),
+                    "invalid packet counted: {roots:?}, with_envelope={with_envelope}, early={early}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposer_valid_retry_survives_unexpected_pair_with_different_signature_bytes() {
+    for retry_early in [false, true] {
+        let sender = Arc::new(RecordingMessageSender::new(0));
+        let mut scenario = proposer_scenario(sender.clone());
+        // The unexpected packet's block bytes must not occupy the remote operators' shares.
+        let valid_shares = scenario.remote_shares.clone();
+        for (_, share) in &mut scenario.remote_shares {
+            *share = SecretKey::random();
+        }
+        seed_proposer_packets(&scenario, &[PROPOSER_BLOCK_ROOT, WRONG_ROOT]);
+        scenario.remote_shares = valid_shares;
+        drain_batch_processor_work(&scenario.manager).await;
+
+        let retry =
+            || seed_proposer_packets(&scenario, &[PROPOSER_ENVELOPE_ROOT, PROPOSER_BLOCK_ROOT]);
+        if retry_early {
+            retry();
+            drain_batch_processor_work(&scenario.manager).await;
+        }
+        let (block, ()) = tokio::join!(sign_proposer_packet(&scenario, true), async {
+            if !retry_early {
+                wait_until(|| sender.attempts() == 1).await;
+                retry();
+            }
+        });
+        assert_eq!(
+            block.as_ref(),
+            &scenario.validator_master.sign(PROPOSER_BLOCK_ROOT)
+        );
+        assert_eq!(
+            wait_for_proposer_envelope(&scenario).await.as_ref(),
+            &scenario.validator_master.sign(PROPOSER_ENVELOPE_ROOT)
+        );
+    }
+}
+
 #[test]
 fn proposer_envelope_rejects_unpaired_and_wrong_companion_shares_before_and_after_registration() {
     for early in [true, false] {
@@ -2988,7 +3171,7 @@ fn proposer_envelope_rejects_unpaired_and_wrong_companion_shares_before_and_afte
                             None,
                             THRESHOLD,
                             keys.master.public_key().compress(),
-                            Some(PROPOSER_BLOCK_ROOT)
+                            PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
                         )
                         .is_continue()
                 );
@@ -3005,7 +3188,7 @@ fn proposer_envelope_rejects_unpaired_and_wrong_companion_shares_before_and_afte
                             None,
                             THRESHOLD,
                             keys.master.public_key().compress(),
-                            Some(PROPOSER_BLOCK_ROOT)
+                            PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
                         )
                         .is_continue()
                 );
@@ -3034,7 +3217,7 @@ fn proposer_identical_share_from_second_round_can_supply_missing_companion() {
                         None,
                         THRESHOLD,
                         keys.master.public_key().compress(),
-                        Some(PROPOSER_BLOCK_ROOT)
+                        PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
                     )
                     .is_continue()
             );
@@ -3056,7 +3239,7 @@ fn proposer_identical_share_from_second_round_can_supply_missing_companion() {
                         None,
                         THRESHOLD,
                         keys.master.public_key().compress(),
-                        Some(PROPOSER_BLOCK_ROOT)
+                        PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
                     )
                     .is_continue()
             );
@@ -3090,13 +3273,13 @@ fn proposer_companion_provenance_is_bound_to_signature_bytes() {
                 None,
                 THRESHOLD,
                 keys.master.public_key().compress(),
-                Some(PROPOSER_BLOCK_ROOT)
+                PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
             )
             .is_continue()
     );
 
-    // Assert: no root evidence from the conflicting signature transfers to the first signature.
-    assert!(matches!(state.try_reconstruct(), Ok(None)));
+    // Only the bytes paired with the decided block reach master verification.
+    expect_master_verification_failure(&state);
 }
 
 #[test]
@@ -3123,7 +3306,7 @@ fn proposer_companion_provenance_keeps_two_distinct_roots_and_ignores_duplicates
                     None,
                     THRESHOLD,
                     keys.master.public_key().compress(),
-                    Some(expected_companion)
+                    PacketPolicy::ProposerEnvelope(expected_companion)
                 )
                 .is_continue()
         );
@@ -3149,7 +3332,12 @@ fn proposer_without_notifier_caches_result_for_a_later_waiter() {
     let mut state = SignatureCollectorState::new(SIGNING_ROOT);
     assert!(
         state
-            .register_request(None, THRESHOLD, validator_pubkey, Some(PROPOSER_BLOCK_ROOT))
+            .register_request(
+                None,
+                THRESHOLD,
+                validator_pubkey,
+                PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
+            )
             .is_continue()
     );
     for (operator, share) in &keys.shares[..THRESHOLD as usize] {
@@ -3169,7 +3357,7 @@ fn proposer_without_notifier_caches_result_for_a_later_waiter() {
                 Some(notify),
                 THRESHOLD,
                 validator_pubkey,
-                Some(PROPOSER_BLOCK_ROOT)
+                PacketPolicy::ProposerEnvelope(PROPOSER_BLOCK_ROOT)
             )
             .is_continue()
     );
@@ -3180,11 +3368,28 @@ fn proposer_without_notifier_caches_result_for_a_later_waiter() {
 
 #[test]
 fn proposer_admission_policy_cannot_change_before_or_after_reconstruction() {
+    use PacketPolicy::{ProposerBlock, ProposerEnvelope, Unrestricted};
+
     for cached in [false, true] {
         for (initial, conflicting) in [
-            (None, Some(PROPOSER_BLOCK_ROOT)),
-            (Some(PROPOSER_BLOCK_ROOT), None),
-            (Some(PROPOSER_BLOCK_ROOT), Some(WRONG_ROOT)),
+            (Unrestricted, ProposerEnvelope(PROPOSER_BLOCK_ROOT)),
+            (ProposerEnvelope(PROPOSER_BLOCK_ROOT), Unrestricted),
+            (
+                ProposerEnvelope(PROPOSER_BLOCK_ROOT),
+                ProposerEnvelope(WRONG_ROOT),
+            ),
+            (
+                ProposerBlock(None),
+                ProposerBlock(Some(PROPOSER_ENVELOPE_ROOT)),
+            ),
+            (
+                ProposerBlock(Some(PROPOSER_ENVELOPE_ROOT)),
+                ProposerBlock(None),
+            ),
+            (
+                ProposerBlock(Some(PROPOSER_ENVELOPE_ROOT)),
+                ProposerBlock(Some(WRONG_ROOT)),
+            ),
         ] {
             // Arrange: first registration fixes the policy for this root.
             let keys = split_random_master();
@@ -3196,8 +3401,12 @@ fn proposer_admission_policy_cannot_change_before_or_after_reconstruction() {
                     .is_continue()
             );
             if cached {
+                let companion = match initial {
+                    ProposerEnvelope(block) => Some(block),
+                    ProposerBlock(_) | Unrestricted => None,
+                };
                 for (operator, share) in &keys.shares[..THRESHOLD as usize] {
-                    state.add_partial_signature(*operator, share.sign(SIGNING_ROOT), initial);
+                    state.add_partial_signature(*operator, share.sign(SIGNING_ROOT), companion);
                 }
                 complete_ready_reconstruction(&mut state);
             }
