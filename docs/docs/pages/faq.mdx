@@ -159,12 +159,19 @@ This is because Reth currently prunes receipts of smart contracts by default. Th
 If you are using Reth as the execution client, you will need to run as [full node](https://reth.rs/run/faq/pruning/) or switch to another execution client.
 For a manual registry resync, stop Anchor, back up the data directory, then move the active
 registry database and any matching `-wal` and `-shm` files out of the directory before restarting.
-The database is `anchor_db.sqlite` for custom configurations and named networks other than Hoodi.
+The replacement public Hoodi registry uses the filename below. Other registries use `anchor_db.sqlite`.
 
 ## How do I move to the replacement public Hoodi registry?
 
-When upgrading with `--network hoodi`, keep your existing data directory. Anchor creates
-`anchor_db-80b1d93d1b27d0c2f6bf11f8a29337537de575d2.sqlite` and syncs the replacement
-registry from block 4186799. It resumes from that file on restart. The old `anchor_db.sqlite`
-belongs to the retired registry. Keep the operator keys and `slashing_protection.sqlite` in
-place. Onchain keysplit also creates a fresh registry-specific cache in its working directory.
+Keep your existing data directory and operator keys. Once the replacement registry is open
+for registrations, check whether your operator public key is already registered there. If it
+is missing, register the same public key. Give the operator ID from the new registry to your
+validator owners so they can register their validators with the new operator IDs. A node
+that has finished syncing will wait for its operator key and assignments before it can do duties.
+
+With `--network hoodi`, Anchor creates
+`anchor_db-80b1d93d1b27d0c2f6bf11f8a29337537de575d2.sqlite` and syncs the new contract
+from block 4186799. A custom testnet directory for the same Hoodi chain and contract uses
+the same file. Keep the SSV network name `hoodi` when switching between the two ways of
+starting Anchor so it can reopen the populated database. Onchain keysplit also uses a registry-specific
+cache in its working directory. Keep your current `slashing_protection.sqlite` in place.

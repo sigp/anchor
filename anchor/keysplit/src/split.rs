@@ -44,7 +44,10 @@ pub fn onchain_split<'a>(
 ) -> Result<Vec<Split<KeyShare>>, KeysplitError> {
     // Construct DB and perform sync
     let network_name = global_config.ssv_network.network_name.as_str();
-    let filename = global_config.ssv_network.registry_db_filename("keysplit");
+    let filename = global_config
+        .ssv_network
+        .registry_db_filename("keysplit")
+        .map_err(KeysplitError::Database)?;
     let db = build_db(network_name, Path::new(&filename));
     let mut syncer =
         SsvEventSyncer::new_keysplit(db.clone(), onchain.rpc, global_config.ssv_network);
@@ -139,13 +142,13 @@ mod tests {
     #[test]
     fn hoodi_keysplit_reopens_registry_specific_operator_keys_and_owner_nonces() {
         let root = tempfile::tempdir().unwrap();
-        let config = GlobalConfig::try_from(&GlobalFlags {
+        let flags = GlobalFlags {
             data_dir: Some(root.path().join("node")),
             testnet_dir: None,
             network: "hoodi".into(),
             debug_level: tracing::Level::INFO,
-        })
-        .unwrap();
+        };
+        let config = GlobalConfig::try_from(&flags).unwrap();
         let network = &config.ssv_network;
         let owner = Address::repeat_byte(1);
         let id = 1u64;
@@ -171,7 +174,9 @@ mod tests {
         let old_key = seed(&legacy, 12);
         drop(legacy);
 
-        let path = root.path().join(network.registry_db_filename("keysplit"));
+        let path = root
+            .path()
+            .join(network.registry_db_filename("keysplit").unwrap());
         assert_eq!(
             path,
             root.path()
@@ -183,7 +188,31 @@ mod tests {
         let new_key = seed(&replacement, 0);
         drop(replacement);
 
-        for (path, key, nonce) in [(&path, &new_key, 0), (&legacy_path, &old_key, 12)] {
+        drop(config);
+        let custom = tempfile::tempdir().unwrap();
+        for (file, value) in [
+            ("ssv_network_name.txt", "hoodi"),
+            ("ssv_eth_network.txt", "hoodi"),
+            (
+                "ssv_contract_address.txt",
+                "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2",
+            ),
+            ("ssv_contract_block.txt", "4186799"),
+            ("ssv_domain_type.txt", "00000505"),
+            ("glamsterdam_epoch.txt", "143616"),
+        ] {
+            std::fs::write(custom.path().join(file), value).unwrap();
+        }
+        let config = GlobalConfig::try_from(&GlobalFlags {
+            testnet_dir: Some(custom.path().to_owned()),
+            ..flags
+        })
+        .unwrap();
+        let network = &config.ssv_network;
+        let custom_path = root
+            .path()
+            .join(network.registry_db_filename("keysplit").unwrap());
+        for (path, key, nonce) in [(&custom_path, &new_key, 0), (&legacy_path, &old_key, 12)] {
             let db = build_db(&network.network_name, path);
             let keys = db.get_keys_for_operators([&id]).unwrap();
             assert_eq!(&keys[0].public_key_to_pem().unwrap(), key);

@@ -461,7 +461,7 @@ impl Client {
         let registry_db_path = config
             .global_config
             .data_dir
-            .registry_database_file(&config.global_config.ssv_network);
+            .registry_database_file(&config.global_config.ssv_network)?;
         let database = Arc::new(
             if let Some(impostor) = &config.impostor {
                 NetworkDatabase::new_as_impostor(&registry_db_path, impostor, network_name)
