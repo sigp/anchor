@@ -39,7 +39,7 @@ use ssz::Encode;
 use task_executor::TaskExecutor;
 use tempfile::TempDir;
 use tokio::{
-    sync::{Barrier, watch},
+    sync::{Barrier, mpsc, watch},
     time::Instant,
 };
 use types::{
@@ -109,6 +109,7 @@ pub(super) async fn run_sign_attestations(
 /// own proposal.
 #[derive(Default)]
 pub(super) struct MockConsensusDecider {
+    pub(super) seed_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     forced_gloas_index: Option<u64>,
     fixed_decision: Option<(Vec<u8>, Arc<Barrier>)>,
     captured_timeouts: Arc<Mutex<Vec<TimeoutMode>>>,
@@ -152,6 +153,9 @@ impl<E: EthSpec> ConsensusDecider<E> for MockConsensusDecider {
         _committee_members: &IndexSet<OperatorId>,
     ) -> Result<Completed<D>, QbftError> {
         self.captured_timeouts.lock().push(timeout_mode);
+        if let Some(tx) = &self.seed_tx {
+            tx.send(initial.as_ssz_bytes()).expect("test seed receiver");
+        }
         // `D: QbftDecidable<E>` requires `'static`, so this downcast is sound. Only the Gloas
         // seed type carries `attestation_data_index`; every other `D` falls through to the echo.
         if let Some(index) = self.forced_gloas_index {

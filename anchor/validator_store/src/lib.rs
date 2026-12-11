@@ -2053,7 +2053,12 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
                             validator_committee_index: aggregator_index,
                             validator_sync_committee_indices: Default::default(),
                         },
-                        version: ForkName::Altair.into(),
+                        // SIP-94 §2 keeps the Altair payload under the Gloas version.
+                        version: if self.spec.fork_name_at_epoch(epoch).gloas_enabled() {
+                            ForkName::Gloas.into()
+                        } else {
+                            ForkName::Altair.into()
+                        },
                         data_ssz: try_to_variable_list(data.as_ssz_bytes(), |provided, max| {
                             Error::SpecificError(SpecificError::DataTooLarge(format!(
                                 "Sync committee data too large for consensus: {} > {}",
