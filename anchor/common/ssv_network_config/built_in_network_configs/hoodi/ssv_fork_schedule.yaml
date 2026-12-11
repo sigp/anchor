@@ -1,8 +1,1 @@
-# SSV Fork Schedule for Hoodi
-# Maps fork names directly to their configuration.
-# Note: Alan fork (genesis) is always at epoch 0 and should not be specified here.
-#
-# Example:
-# boole:
-#   epoch: 12500
-#   domain_type: "00000002"
+# Boole has no activation epoch on public Hoodi. Its reserved domain is 00000506.

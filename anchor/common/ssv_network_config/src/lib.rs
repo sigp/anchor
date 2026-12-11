@@ -6,14 +6,14 @@ use std::{
     str::FromStr,
 };
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, address};
 use enr::{CombinedKey, Enr};
 use eth2_network_config::Eth2NetworkConfig;
 // Re-export fork types for convenience
 pub use fork::{ALAN_TOPIC_PREFIX, FORK_PREPARATION_EPOCHS, Fork, ForkConfig, ForkSchedule};
 use serde::Deserialize;
 use ssv_types::domain_type::DomainType;
-use types::{Epoch, GasLimitSchedule};
+use types::{Epoch, EthSpecId, GasLimitSchedule, GnosisEthSpec, MainnetEthSpec, MinimalEthSpec};
 
 /// Immutable name of an SSV network (e.g., "mainnet", "holesky").
 ///
@@ -38,6 +38,9 @@ type ForkScheduleFile = std::collections::HashMap<Fork, ForkConfigYaml>;
 
 const GAS_LIMIT_SCHEDULE_FILE: &str = "ssv_gas_limit_schedule.yaml";
 const ETH_NETWORK_FILE: &str = "ssv_eth_network.txt";
+const HOODI_CHAIN_ID: u64 = 560_048;
+// This registry owns its cache filenames even if the built-in preset changes again.
+const HOODI_REPLACEMENT_REGISTRY: Address = address!("80b1D93D1b27d0C2f6Bf11F8A29337537De575d2");
 
 macro_rules! include_str_for_net {
     ($network:ident, $file:literal) => {
@@ -78,6 +81,23 @@ pub struct SsvNetworkConfig {
 }
 
 impl SsvNetworkConfig {
+    /// Public Hoodi's replacement registry reuses operator IDs. Keep its on-disk caches
+    /// separate from the retired registry, including when both use the same data directory.
+    pub fn registry_db_filename(&self, stem: &str) -> Result<String, String> {
+        if self.ssv_contract == HOODI_REPLACEMENT_REGISTRY {
+            let network = &self.eth2_network;
+            let spec = match network.eth_spec_id()? {
+                EthSpecId::Mainnet => network.chain_spec::<MainnetEthSpec>(),
+                EthSpecId::Minimal => network.chain_spec::<MinimalEthSpec>(),
+                EthSpecId::Gnosis => network.chain_spec::<GnosisEthSpec>(),
+            }?;
+            if spec.deposit_chain_id == HOODI_CHAIN_ID {
+                return Ok(format!("{stem}-{:x}.sqlite", self.ssv_contract));
+            }
+        }
+        Ok(format!("{stem}.sqlite"))
+    }
+
     pub fn constant(name: &str) -> Result<Option<Self>, String> {
         let (enr_yaml, address, block, domain_type, fork_schedule_yaml) = match name {
             "mainnet" => get_hardcoded!(mainnet),
@@ -354,12 +374,51 @@ mod tests {
     }
 
     #[test]
-    fn test_constant_hoodi_loads_valid_config() {
+    fn test_constant_hoodi_matches_replacement_registry() {
         // Act
         let config = SsvNetworkConfig::constant(HOODI).unwrap().unwrap();
 
         // Assert
         assert_valid_fork_schedule(&config);
+        assert_eq!(
+            config.ssv_contract,
+            "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2"
+                .parse::<Address>()
+                .unwrap()
+        );
+        assert_eq!(config.ssv_contract_block, 4_186_799);
+        assert_eq!(
+            config.fork_schedule.domain_type(Fork::Alan),
+            Some(DomainType([0, 0, 5, 5]))
+        );
+        assert_eq!(config.fork_schedule.fork_epoch(Fork::Boole), None);
+    }
+
+    #[test]
+    fn keysplit_cache_uses_execution_chain_id_on_minimal_and_gnosis_presets() {
+        fn check<E: types::EthSpec>(mut spec: types::ChainSpec) {
+            let mut network = SsvNetworkConfig::constant(HOODI).unwrap().unwrap();
+            for (chain_id, expected) in [
+                (
+                    560_048,
+                    "keysplit-80b1d93d1b27d0c2f6bf11f8a29337537de575d2.sqlite",
+                ),
+                (1, "keysplit.sqlite"),
+            ] {
+                spec.deposit_chain_id = chain_id;
+                network.eth2_network.config = types::Config::from_chain_spec::<E>(&spec);
+                assert_eq!(network.registry_db_filename("keysplit").unwrap(), expected);
+            }
+        }
+        check::<types::MinimalEthSpec>(types::ChainSpec::minimal());
+        check::<types::GnosisEthSpec>(types::ChainSpec::gnosis());
+    }
+
+    #[test]
+    fn unrecognized_preset_cannot_select_a_cache_for_the_replacement_registry() {
+        let mut network = SsvNetworkConfig::constant(HOODI).unwrap().unwrap();
+        network.eth2_network.config.preset_base = "unknown".into();
+        assert!(network.registry_db_filename("keysplit").is_err());
     }
 
     #[test]

@@ -458,20 +458,15 @@ impl Client {
         // Get network name for database isolation (stable across forks)
         let network_name = config.global_config.ssv_network.network_name.as_str();
 
-        // Open database using network name for network isolation
+        let registry_db_path = config
+            .global_config
+            .data_dir
+            .registry_database_file(&config.global_config.ssv_network)?;
         let database = Arc::new(
             if let Some(impostor) = &config.impostor {
-                NetworkDatabase::new_as_impostor(
-                    &config.global_config.data_dir.database_file(),
-                    impostor,
-                    network_name,
-                )
+                NetworkDatabase::new_as_impostor(&registry_db_path, impostor, network_name)
             } else {
-                NetworkDatabase::new(
-                    &config.global_config.data_dir.database_file(),
-                    &pubkey,
-                    network_name,
-                )
+                NetworkDatabase::new(&registry_db_path, &pubkey, network_name)
             }
             .map_err(|e| format!("Unable to open Anchor database: {e}"))?,
         );
@@ -1128,6 +1123,9 @@ pub fn load_pem_certificate<P: AsRef<Path>>(pem_path: P) -> Result<Certificate, 
         .map_err(|e| format!("Unable to read certificate file: {e}"))?;
     Certificate::from_pem(&buf).map_err(|e| format!("Unable to parse certificate: {e}"))
 }
+
+#[cfg(test)]
+mod registry_database_tests;
 
 #[cfg(test)]
 mod gossip_message_id_v2_activation_tests {
