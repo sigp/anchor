@@ -72,8 +72,8 @@ impl DataDir {
         self.path.join("encrypted_private_key.json")
     }
 
-    pub fn database_file(&self) -> PathBuf {
-        self.path.join("anchor_db.sqlite")
+    pub fn registry_database_file(&self, network: &SsvNetworkConfig) -> PathBuf {
+        self.path.join(network.registry_db_filename("anchor_db"))
     }
 
     pub fn slashing_database_file(&self) -> PathBuf {
@@ -124,6 +124,45 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn only_the_named_hoodi_preset_selects_the_replacement_database() {
+        let root = TempDir::new().unwrap();
+        let dir = DataDir::new(root.path().to_owned()).unwrap();
+        let legacy = root.path().join("anchor_db.sqlite");
+        let hoodi = SsvNetworkConfig::constant("hoodi").unwrap().unwrap();
+
+        assert_eq!(
+            dir.registry_database_file(&hoodi),
+            root.path()
+                .join("anchor_db-80b1d93d1b27d0c2f6bf11f8a29337537de575d2.sqlite")
+        );
+        for name in ["mainnet", "holesky", "sepolia"] {
+            let network = SsvNetworkConfig::constant(name).unwrap().unwrap();
+            assert_eq!(dir.registry_database_file(&network), legacy, "{name}");
+            assert_eq!(network.registry_db_filename("keysplit"), "keysplit.sqlite");
+        }
+
+        // Even a custom configuration which copies the public Hoodi name and registry retains
+        // its own existing database unless the operator explicitly switches to the named preset.
+        let custom = TempDir::new().unwrap();
+        for (name, value) in [
+            ("ssv_network_name.txt", "hoodi".to_string()),
+            ("ssv_eth_network.txt", "hoodi".to_string()),
+            ("ssv_contract_address.txt", hoodi.ssv_contract.to_string()),
+            (
+                "ssv_contract_block.txt",
+                hoodi.ssv_contract_block.to_string(),
+            ),
+            ("ssv_domain_type.txt", "00000505".to_string()),
+        ] {
+            std::fs::write(custom.path().join(name), value).unwrap();
+        }
+        let network = SsvNetworkConfig::load(custom.path().to_owned()).unwrap();
+        assert_eq!(dir.registry_database_file(&network), legacy);
+        assert_eq!(network.registry_db_filename("keysplit"), "keysplit.sqlite");
+        assert!(!legacy.exists());
+    }
 
     #[test]
     fn test_lock() {

@@ -64,6 +64,8 @@ macro_rules! get_hardcoded {
 
 #[derive(Clone, Debug)]
 pub struct SsvNetworkConfig {
+    /// True for a named preset selected with `--network`.
+    is_builtin: bool,
     pub eth2_network: Eth2NetworkConfig,
     pub ssv_boot_nodes: Option<Vec<Enr<CombinedKey>>>,
     pub ssv_contract: Address,
@@ -78,6 +80,16 @@ pub struct SsvNetworkConfig {
 }
 
 impl SsvNetworkConfig {
+    /// Public Hoodi's replacement registry reuses operator IDs. Keep its on-disk caches
+    /// separate from the retired registry, including when both use the same data directory.
+    pub fn registry_db_filename(&self, stem: &str) -> String {
+        if self.is_builtin && self.network_name == "hoodi" {
+            format!("{stem}-{:x}.sqlite", self.ssv_contract)
+        } else {
+            format!("{stem}.sqlite")
+        }
+    }
+
     pub fn constant(name: &str) -> Result<Option<Self>, String> {
         let (enr_yaml, address, block, domain_type, fork_schedule_yaml) = match name {
             "mainnet" => get_hardcoded!(mainnet),
@@ -99,6 +111,7 @@ impl SsvNetworkConfig {
             validate_gas_limit_schedule(eth2_network.config.gas_limit_schedule.clone())
                 .map_err(|e| format!("Invalid built-in gas limit schedule for {name}: {e}"))?;
         Ok(Some(Self {
+            is_builtin: true,
             eth2_network,
             ssv_boot_nodes: Some(
                 serde_yaml::from_str(enr_yaml).map_err(|_| "Unable to parse built-in yaml!")?,
@@ -187,6 +200,7 @@ impl SsvNetworkConfig {
         };
 
         Ok(Self {
+            is_builtin: false,
             ssv_boot_nodes,
             ssv_contract: read(&base_dir.join("ssv_contract_address.txt"))?,
             ssv_contract_block: read(&base_dir.join("ssv_contract_block.txt"))?,
@@ -354,12 +368,24 @@ mod tests {
     }
 
     #[test]
-    fn test_constant_hoodi_loads_valid_config() {
+    fn test_constant_hoodi_matches_replacement_registry() {
         // Act
         let config = SsvNetworkConfig::constant(HOODI).unwrap().unwrap();
 
         // Assert
         assert_valid_fork_schedule(&config);
+        assert_eq!(
+            config.ssv_contract,
+            "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2"
+                .parse::<Address>()
+                .unwrap()
+        );
+        assert_eq!(config.ssv_contract_block, 4_186_799);
+        assert_eq!(
+            config.fork_schedule.domain_type(Fork::Alan),
+            Some(DomainType([0, 0, 5, 5]))
+        );
+        assert_eq!(config.fork_schedule.fork_epoch(Fork::Boole), None);
     }
 
     #[test]
