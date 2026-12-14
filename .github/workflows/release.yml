@@ -33,7 +33,7 @@ jobs:
                         runner: 'ubuntu-24.04'
                         profile: maxperf
                     -   arch: aarch64-apple-darwin
-                        runner: macos-14
+                        runner: macos-15
                         profile: maxperf
 
         runs-on:    ${{ matrix.runner }}
