@@ -375,7 +375,10 @@ pub struct AnchorValidatorStore<
     voting_assignments_tx: watch::Sender<Option<Arc<VotingAssignments>>>,
     /// Watch channel for `AggregationAssignments` (cached at the aggregation deadline)
     aggregation_assignments_tx: watch::Sender<Option<Arc<AggregationAssignments<E>>>>,
+    /// Operator gas limit for pre-Gloas validator registrations.
     gas_limit_override: Option<u64>,
+    /// Operator gas limit for Gloas proposer preferences; never falls back to the one above.
+    gas_limit_epbs_override: Option<u64>,
     gas_limit_schedule: GasLimitSchedule,
     // MEV configuration is applied at the operator level and applies to all validators this
     // operator controls
@@ -564,6 +567,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         private_key: Option<Rsa<Private>>,
         fork_schedule: Arc<ForkSchedule>,
         gas_limit_override: Option<u64>,
+        gas_limit_epbs_override: Option<u64>,
         gas_limit_schedule: GasLimitSchedule,
         builder_boost_factor: Option<u64>,
         prefer_builder_proposals: bool,
@@ -591,6 +595,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             voting_assignments_tx: watch::channel(None).0,
             aggregation_assignments_tx: watch::channel(None).0,
             gas_limit_override,
+            gas_limit_epbs_override,
             gas_limit_schedule,
             builder_boost_factor,
             prefer_builder_proposals,
@@ -604,7 +609,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
     }
 
     fn proposer_preference_gas_limit(&self, epoch: Epoch) -> u64 {
-        self.gas_limit_override
+        self.gas_limit_epbs_override
             .filter(|&limit| limit != 0)
             .or_else(|| self.gas_limit_schedule.gas_limit_for_epoch(epoch))
             .unwrap_or(DEFAULT_GAS_LIMIT)
@@ -613,7 +618,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
     /// Report the effective preference target for the first relevant proposal epoch at startup.
     pub fn log_proposer_preference_gas_limit(&self, proposal_epoch: Epoch) {
         let scheduled_gas_limit = self.gas_limit_schedule.gas_limit_for_epoch(proposal_epoch);
-        let source = if self.gas_limit_override.is_some_and(|limit| limit != 0) {
+        let source = if self.gas_limit_epbs_override.is_some_and(|limit| limit != 0) {
             "operator_override"
         } else if scheduled_gas_limit.is_some() {
             "ssv_schedule"
@@ -624,7 +629,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             %proposal_epoch,
             target_gas_limit = self.proposer_preference_gas_limit(proposal_epoch),
             source,
-            configured_gas_limit = self.gas_limit_override,
+            configured_gas_limit = self.gas_limit_epbs_override,
             scheduled_gas_limit,
             schedule_entries = self.gas_limit_schedule.as_vec().len(),
             "Proposer preference gas limit"
@@ -4235,7 +4240,10 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> ValidatorStore
         Some(ProposalData {
             validator_index,
             fee_recipient,
-            gas_limit: self.gas_limit_override.unwrap_or(DEFAULT_GAS_LIMIT),
+            gas_limit: self
+                .gas_limit_override
+                .filter(|&limit| limit != 0)
+                .unwrap_or(DEFAULT_GAS_LIMIT),
             builder_proposals: true,
         })
     }

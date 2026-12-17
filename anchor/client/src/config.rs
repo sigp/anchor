@@ -132,8 +132,10 @@ pub struct Config {
     pub disable_slashing_protection: bool,
     /// Act as impostor
     pub impostor: Option<OperatorId>,
-    /// Explicit operator gas limit for registrations and proposer preferences.
+    /// Explicit operator gas limit for pre-Gloas validator registrations.
     pub gas_limit_override: Option<u64>,
+    /// Explicit operator gas limit for Gloas proposer preferences.
+    pub gas_limit_epbs_override: Option<u64>,
     /// Block boost factor
     pub builder_boost_factor: Option<u64>,
     /// Should external payloads always be preferred
@@ -206,6 +208,7 @@ impl Config {
             proposer_delays: ProposerDelays::default(),
             proposer_round_timeout: PROPOSER_ROUND_TIMEOUT,
             gas_limit_override: None,
+            gas_limit_epbs_override: None,
             disable_latency_measurement_service: false,
             enable_beacon_head_monitor: true,
             enable_payload_available_monitor: true,
@@ -323,6 +326,7 @@ pub fn from_cli(mut cli_args: Node, global_config: GlobalConfig) -> Result<Confi
     }
 
     config.gas_limit_override = cli_args.payload_building_options.gas_limit;
+    config.gas_limit_epbs_override = cli_args.payload_building_options.gas_limit_epbs;
 
     let allow_dangerous_proposer_delay = cli_args
         .payload_building_options

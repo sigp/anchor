@@ -353,7 +353,7 @@ async fn proposer_preferences_gas_schedule_uses_proposal_epoch_across_gloas() {
         OperatorId(1),
         HarnessOptions {
             spec,
-            gas_limit_override: None,
+            gas_limit_epbs_override: None,
             gas_limit_schedule: GasLimitSchedule::new(vec![
                 GasLimitScheduleEntry {
                     epoch: first_gloas_epoch - 1,
@@ -454,7 +454,7 @@ async fn proposer_preferences_gas_schedule_uses_proposal_epoch_across_gloas() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn proposer_preferences_gas_override_preserves_legacy_proposal_data() {
+async fn proposer_preferences_gas_overrides_are_independent_of_legacy_proposal_data() {
     let epoch = Epoch::new(0);
     let scheduled = 200_000_000;
     let mut spec = gloas_at_genesis_spec();
@@ -463,12 +463,28 @@ async fn proposer_preferences_gas_override_preserves_legacy_proposal_data() {
             epoch,
             gas_limit: 80_000_000,
         }]);
-    for (gas_limit_override, has_schedule, expected_legacy, expected_preference) in [
-        (None, false, 36_000_000, 36_000_000),
-        (None, true, 36_000_000, scheduled),
-        (Some(0), true, 0, scheduled),
-        (Some(36_000_000), true, 36_000_000, 36_000_000),
-        (Some(300_000_000), true, 300_000_000, 300_000_000),
+    for (
+        gas_limit_override,
+        gas_limit_epbs_override,
+        has_schedule,
+        expected_legacy,
+        expected_preference,
+    ) in [
+        (None, None, false, 36_000_000, 36_000_000),
+        (None, None, true, 36_000_000, scheduled),
+        (Some(60_000_000), None, true, 60_000_000, scheduled),
+        (None, Some(60_000_000), true, 36_000_000, 60_000_000),
+        (
+            Some(60_000_000),
+            Some(36_000_000),
+            true,
+            60_000_000,
+            36_000_000,
+        ),
+        (None, Some(0), true, 36_000_000, scheduled),
+        (None, Some(0), false, 36_000_000, 36_000_000),
+        (Some(0), None, true, 36_000_000, scheduled),
+        (None, Some(300_000_000), true, 36_000_000, 300_000_000),
     ] {
         let schedule = if has_schedule {
             GasLimitSchedule::new(vec![GasLimitScheduleEntry {
@@ -486,6 +502,7 @@ async fn proposer_preferences_gas_override_preserves_legacy_proposal_data() {
             HarnessOptions {
                 spec: Arc::clone(&spec),
                 gas_limit_override,
+                gas_limit_epbs_override,
                 gas_limit_schedule: schedule,
                 ..Default::default()
             },
@@ -499,7 +516,7 @@ async fn proposer_preferences_gas_override_preserves_legacy_proposal_data() {
         assert_eq!(
             store.proposal_data(&pubkey).unwrap().gas_limit,
             expected_legacy,
-            "override {gas_limit_override:?}"
+            "overrides {gas_limit_override:?} {gas_limit_epbs_override:?} schedule {has_schedule}"
         );
         assert_eq!(
             store
@@ -507,7 +524,7 @@ async fn proposer_preferences_gas_override_preserves_legacy_proposal_data() {
                 .unwrap()
                 .gas_limit,
             expected_preference,
-            "override {gas_limit_override:?}"
+            "overrides {gas_limit_override:?} {gas_limit_epbs_override:?} schedule {has_schedule}"
         );
     }
 }
