@@ -254,7 +254,7 @@ impl<S: SlotClock + Clone + 'static> SignatureCollectorManager<S> {
                 let _ = sender.send(CollectorMessage {
                     kind: CollectorMessageKind::RegisterNotifier {
                         notify: Some(result_tx),
-                        required_companion: None,
+                        registration: NotifierRegistration::Collect(PacketPolicy::Unrestricted),
                         threshold: cloned_metadata.threshold,
                         validator_pubkey,
                     },
@@ -392,12 +392,18 @@ impl<S: SlotClock + Clone + 'static> SignatureCollectorManager<S> {
             .get()
             .ok_or(CollectionError::OwnOperatorIdUnknown)?;
         let (result_tx, result_rx) = oneshot::channel();
-        let mut registrations = Vec::with_capacity(2);
-        if let Some(envelope) = &envelope {
-            registrations.push((envelope.root, None, Some(block.root)));
-        }
-        registrations.push((block.root, Some(result_tx), None));
-        for (root, notify, required_companion) in registrations {
+        let envelope_root = envelope.as_ref().map(|data| data.root);
+        let envelope_registration =
+            envelope_root.map(|root| (root, None, PacketPolicy::ProposerEnvelope(block.root)));
+        let block_registration = (
+            block.root,
+            Some(result_tx),
+            PacketPolicy::ProposerBlock(envelope_root),
+        );
+        for (root, notify, packet_policy) in envelope_registration
+            .into_iter()
+            .chain([block_registration])
+        {
             // Queue the envelope policy before block completion can release the callback.
             // A dropped acknowledgement also stops publication after failed admission.
             let (registered_tx, registered_rx) = oneshot::channel();
@@ -416,7 +422,7 @@ impl<S: SlotClock + Clone + 'static> SignatureCollectorManager<S> {
                                 notify,
                                 threshold: metadata.threshold,
                                 validator_pubkey: pubkey,
-                                required_companion,
+                                registration: NotifierRegistration::Collect(packet_policy),
                             },
                             _drop_on_finish: drop_on_finish,
                         })
@@ -502,12 +508,23 @@ impl<S: SlotClock + Clone + 'static> SignatureCollectorManager<S> {
                 if collector.for_slot != metadata.slot {
                     return;
                 }
+                let registration = match required_companion {
+                    Some(block) => {
+                        NotifierRegistration::Collect(PacketPolicy::ProposerEnvelope(block))
+                    }
+                    None if metadata.role == Role::Proposer
+                        && metadata.kind == PartialSignatureKind::PostConsensus =>
+                    {
+                        NotifierRegistration::WaitForBlock
+                    }
+                    None => NotifierRegistration::Collect(PacketPolicy::Unrestricted),
+                };
                 let _ = collector.sender.send(CollectorMessage {
                     kind: CollectorMessageKind::RegisterNotifier {
                         notify: Some(result_tx),
                         threshold: metadata.threshold,
                         validator_pubkey,
-                        required_companion,
+                        registration,
                     },
                     _drop_on_finish: drop_on_finish,
                 });
@@ -841,26 +858,19 @@ impl<S: SlotClock + Clone + 'static> SignatureCollectorManager<S> {
         if messages.kind != PartialSignatureKind::PostConsensus {
             return self.receive_partial_signatures(messages);
         }
-        for message in &messages.messages {
-            let companion_root = (messages.messages.len() == 2)
-                .then(|| {
-                    messages
-                        .messages
-                        .iter()
-                        .find(|other| {
-                            other.signing_root != message.signing_root
-                                && other.validator_index == message.validator_index
-                                && other.signer == message.signer
-                        })
-                        .map(|other| other.signing_root)
-                })
-                .flatten();
-            self.receive_partial_signature_with_companion(
-                message.clone(),
-                messages.slot,
-                companion_root,
-                true,
-            )?;
+        let companions = match &messages.messages[..] {
+            [_] => [None, None],
+            [first, second]
+                if first.signing_root != second.signing_root
+                    && first.validator_index == second.validator_index
+                    && first.signer == second.signer =>
+            {
+                [Some(second.signing_root), Some(first.signing_root)]
+            }
+            _ => return Ok(()),
+        };
+        for (message, companion) in messages.messages.into_iter().zip(companions) {
+            self.receive_partial_signature_with_companion(message, messages.slot, companion, true)?;
         }
         Ok(())
     }
@@ -1087,7 +1097,7 @@ enum CollectorMessageKind {
     /// A new task is waiting for the result of this collector instance.
     RegisterNotifier {
         notify: Option<oneshot::Sender<Arc<Signature>>>,
-        required_companion: Option<Hash256>,
+        registration: NotifierRegistration,
         threshold: u64,
         validator_pubkey: PublicKeyBytes,
     },
@@ -1244,10 +1254,15 @@ async fn signature_collector_loop<G: Send + 'static>(
                 notify,
                 threshold,
                 validator_pubkey,
-                required_companion,
+                registration,
             } => {
+                let Some(packet_policy) = registration.packet_policy(state.registration.as_ref())
+                else {
+                    // Early shares alone cannot establish a block's optional envelope root.
+                    continue;
+                };
                 if state
-                    .register_request(notify, threshold, validator_pubkey, required_companion)
+                    .register_request(notify, threshold, validator_pubkey, packet_policy)
                     .is_break()
                 {
                     return;
@@ -1406,19 +1421,52 @@ enum ReconstructionFailure {
     MasterVerification,
 }
 
+#[derive(Debug)]
+enum NotifierRegistration {
+    Collect(PacketPolicy),
+    WaitForBlock,
+}
+
+impl NotifierRegistration {
+    fn packet_policy(self, current: Option<&CollectorRegistration>) -> Option<PacketPolicy> {
+        match self {
+            Self::Collect(policy) => Some(policy),
+            // A block waiter only knows the block root. Reuse the registered builder choice.
+            Self::WaitForBlock => current.map(|registration| match registration.packet_policy {
+                policy @ PacketPolicy::ProposerBlock(_) => policy,
+                _ => PacketPolicy::Unrestricted,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketPolicy {
+    Unrestricted,
+    ProposerBlock(Option<Hash256>),
+    ProposerEnvelope(Hash256),
+}
+
+impl PacketPolicy {
+    fn accepts(self, companion: Option<Hash256>) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::ProposerBlock(envelope) => companion.is_none() || companion == envelope,
+            Self::ProposerEnvelope(block) => companion == Some(block),
+        }
+    }
+}
+
 struct CollectorRegistration {
     threshold: u64,
     validator_pubkey: PublicKeyBytes,
     decompressed_validator_pubkey: PublicKey,
-    required_companion: Option<Hash256>,
+    packet_policy: PacketPolicy,
 }
 
-/// A share and its bounded authenticated proposer packet witnesses.
 struct CollectedShare {
     signature: Signature,
-    // A proposer can send in at most two rounds. Identical signatures may gain a witness
-    // in the later round, but conflicting signature bytes cannot borrow that evidence.
-    companion_roots: [Option<Hash256>; 2],
+    companion_root: Option<Hash256>,
 }
 
 /// Invariant: once `full_signature` is `Some`, both `signature_share` and
@@ -1427,6 +1475,9 @@ struct SignatureCollectorState {
     signing_root: Hash256,
     notifiers: Vec<oneshot::Sender<Arc<Signature>>>,
     signature_share: HashMap<OperatorId, CollectedShare>,
+    // Two proposer rounds can arrive before registration. Keep the second packet's own
+    // signature if its companion differs, since only one packet may match the decision.
+    early_retries: HashMap<OperatorId, CollectedShare>,
     full_signature: Option<Arc<Signature>>,
     registration: Option<CollectorRegistration>,
 }
@@ -1437,6 +1488,7 @@ impl SignatureCollectorState {
             signing_root,
             notifiers: vec![],
             signature_share: HashMap::new(),
+            early_retries: HashMap::new(),
             full_signature: None,
             registration: None,
         }
@@ -1445,7 +1497,7 @@ impl SignatureCollectorState {
     /// Register a task waiting for the reconstructed signature.
     ///
     /// The first registration fixes the threshold, validator master public key,
-    /// and required companion root. Later registrations must match all three. A matching caller
+    /// and packet policy. Later registrations must match all three. A matching caller
     /// receives a cached verified signature immediately, or is queued until reconstruction
     /// completes.
     ///
@@ -1457,12 +1509,12 @@ impl SignatureCollectorState {
         notify: Option<oneshot::Sender<Arc<Signature>>>,
         new_threshold: u64,
         validator_pubkey: PublicKeyBytes,
-        required_companion: Option<Hash256>,
+        packet_policy: PacketPolicy,
     ) -> ControlFlow<()> {
         if let Some(registration) = &self.registration {
             if new_threshold != registration.threshold
                 || validator_pubkey != registration.validator_pubkey
-                || required_companion != registration.required_companion
+                || packet_policy != registration.packet_policy
             {
                 error!(
                     new_threshold,
@@ -1484,11 +1536,16 @@ impl SignatureCollectorState {
                 threshold: new_threshold,
                 validator_pubkey,
                 decompressed_validator_pubkey,
-                required_companion,
+                packet_policy,
             });
-            if let Some(required_root) = required_companion {
+            if packet_policy != PacketPolicy::Unrestricted {
                 self.signature_share
-                    .retain(|_, share| share.companion_roots.contains(&Some(required_root)));
+                    .retain(|_, share| packet_policy.accepts(share.companion_root));
+            }
+            for (operator_id, share) in mem::take(&mut self.early_retries) {
+                if packet_policy.accepts(share.companion_root) {
+                    self.signature_share.entry(operator_id).or_insert(share);
+                }
             }
         }
 
@@ -1524,33 +1581,29 @@ impl SignatureCollectorState {
         if self
             .registration
             .as_ref()
-            .and_then(|registration| registration.required_companion)
-            .is_some_and(|required_root| companion_root != Some(required_root))
+            .is_some_and(|registration| !registration.packet_policy.accepts(companion_root))
         {
             return;
         }
+        let share = CollectedShare {
+            signature,
+            companion_root,
+        };
         match self.signature_share.entry(operator_id) {
             hash_map::Entry::Vacant(entry) => {
-                entry.insert(CollectedShare {
-                    signature,
-                    companion_roots: [companion_root, None],
-                });
+                entry.insert(share);
             }
-            hash_map::Entry::Occupied(mut entry) => {
-                if entry.get().signature != signature {
+            hash_map::Entry::Occupied(entry) => {
+                if entry.get().signature != share.signature {
                     // We can not know which signature is correct. This is serious
                     // misbehaviour from the operator!
                     error!(
                         ?operator_id,
                         "Received conflicting signatures from operator"
                     );
-                } else if let Some(root) = companion_root {
-                    let roots = &mut entry.get_mut().companion_roots;
-                    if !roots.contains(&Some(root))
-                        && let Some(empty) = roots.iter_mut().find(|root| root.is_none())
-                    {
-                        *empty = Some(root);
-                    }
+                }
+                if self.registration.is_none() && entry.get().companion_root != companion_root {
+                    self.early_retries.entry(operator_id).or_insert(share);
                 }
             }
         }
