@@ -14,11 +14,12 @@ use ssv_types::{
     },
     partial_sig::PartialSignatureKind,
 };
-use ssz::Encode;
+use ssz::{Decode, Encode};
 use ssz_types::VariableList;
+use tokio::sync::mpsc;
 use types::{
-    ContributionAndProof, Domain, EthSpec, ForkName, Hash256, MainnetEthSpec, SignedRoot, Slot,
-    SyncCommitteeContribution, SyncSelectionProof, SyncSubnetId,
+    ContributionAndProof, Domain, Epoch, EthSpec, ForkName, Hash256, MainnetEthSpec, SignedRoot,
+    Slot, SyncCommitteeContribution, SyncSelectionProof, SyncSubnetId,
 };
 use validator_store::{ContributionToSign, ValidatorStore};
 
@@ -369,5 +370,94 @@ async fn pre_boole_callbacks_use_the_complete_fixed_decided_descriptor() {
             other => panic!("expected post-consensus batch requester, got {other:?}"),
         }
         assert_eq!(call.signing_root, expected_root);
+    }
+}
+
+/// The standalone writer selects its outer version from the duty slot. Either version of the
+/// same first-Gloas-slot decision must reach the collector with the Altair contribution root.
+#[tokio::test]
+async fn standalone_sync_contribution_version_at_gloas_boundary() {
+    let gloas_epoch = Epoch::new(1);
+    let first_gloas_slot = gloas_epoch.start_slot(MainnetEthSpec::slots_per_epoch());
+    let fixture = ContributionSpec {
+        subnet: 1,
+        block_root_byte: 0x31,
+    };
+    for (slot, writer_version, peer_version) in [
+        (first_gloas_slot - 1, ForkName::Altair, ForkName::Altair),
+        (first_gloas_slot, ForkName::Gloas, ForkName::Altair),
+        (first_gloas_slot, ForkName::Gloas, ForkName::Gloas),
+    ] {
+        let committee = create_committee_setup(
+            &PRIMARY_COMMITTEE_OPERATOR_IDS,
+            1,
+            AGGREGATOR_INDEX as usize,
+        );
+        let pubkey = committee.validators[0].public_key;
+        let index = committee.validators[0].index.expect("test validator index");
+        let owner = committee.cluster.owner;
+        let mut contributions = decided(&[fixture]);
+        contributions[0].contribution.contribution.slot = slot;
+        let mut peer = fixed_consensus_data(pubkey, index, &contributions);
+        peer.duty.slot = slot;
+        peer.version = peer_version.into();
+        let mut decider = MockConsensusDecider::fixed_after_barrier(&peer, 1);
+        let (seed_tx, mut seed_rx) = mpsc::unbounded_channel();
+        decider.seed_tx = Some(seed_tx);
+        let mut spec = gloas_at_epoch_spec(gloas_epoch);
+        std::sync::Arc::get_mut(&mut spec).unwrap().fulu_fork_epoch = Some(Epoch::new(0));
+        let harness = ValidatorStoreTestHarness::new_with_options(
+            vec![committee],
+            OUR_OPERATOR_ID,
+            HarnessOptions {
+                active_fork: Fork::Alan,
+                spec,
+                decider,
+                ..Default::default()
+            },
+        );
+        let store = &harness.validator_store;
+        assert!(
+            store
+                .update_aggregation_assignments(AggregationAssignments {
+                    slot,
+                    aggregator_committees: HashMap::new(),
+                    multi_sync_aggregators: HashMap::new(),
+                    consensus_data_by_ssv_committee: HashMap::new(),
+                })
+                .is_empty()
+        );
+        let mut request = contribution_to_sign(pubkey, fixture);
+        request.contribution.slot = slot;
+        let stream = store.sign_sync_committee_contributions(vec![request]);
+        tokio::pin!(stream);
+        let signed = stream
+            .next()
+            .await
+            .expect("one contribution batch")
+            .expect("valid contribution");
+        let proposal = ProposerConsensusData::from_ssz_bytes(&seed_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(proposal.version, writer_version.into(), "slot {slot}");
+        assert_eq!(proposal.duty.slot, slot);
+        assert_eq!(proposal.data_ssz, peer.data_ssz);
+        store
+            .create_proposer_consensus_data_validator(pubkey, owner, slot)
+            .do_validation(&peer, &proposal)
+            .expect("compatible peer contribution");
+
+        let mut expected = message(fixture);
+        expected.contribution.slot = slot;
+        assert_eq!(signed.len(), 1);
+        assert_eq!(signed[0].message, expected);
+        let epoch = slot.epoch(MainnetEthSpec::slots_per_epoch());
+        let domain = harness.spec.get_domain(
+            epoch,
+            Domain::ContributionAndProof,
+            &harness.spec.fork_at_epoch(epoch),
+            harness.genesis_validators_root,
+        );
+        let calls = harness.captured_calls.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].signing_root, expected.signing_root(domain));
     }
 }
