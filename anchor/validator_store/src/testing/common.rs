@@ -7,6 +7,7 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     future::Future,
+    num::NonZeroU64,
     pin::Pin,
     sync::{
         Arc,
@@ -53,8 +54,8 @@ use validator_store::{
 };
 
 use crate::{
-    AggregationAssignments, AnchorValidatorStore, Error, ProposerDelays, VotingAssignments,
-    VotingContext, aggregator_post_consensus::AggregatorPostConsensusShared,
+    AggregationAssignments, AnchorValidatorStore, Error, GasLimitOverrides, ProposerDelays,
+    VotingAssignments, VotingContext, aggregator_post_consensus::AggregatorPostConsensusShared,
 };
 
 pub(super) const TEST_SLOT: u64 = 1;
@@ -500,7 +501,7 @@ pub(super) struct HarnessOptions {
     pub(super) proposer_delays: ProposerDelays,
     /// Proposer QBFT quick-round timeout wired into the store. Defaults to the SIP-102 value.
     pub(super) proposer_round_timeout: Duration,
-    pub(super) gas_limit_override: Option<u64>,
+    pub(super) gas_limit_overrides: GasLimitOverrides,
     pub(super) gas_limit_schedule: GasLimitSchedule,
 }
 
@@ -519,7 +520,10 @@ impl Default for HarnessOptions {
             active_fork: Fork::Boole,
             proposer_delays: ProposerDelays::default(),
             proposer_round_timeout: PROPOSER_ROUND_TIMEOUT,
-            gas_limit_override: Some(30_000_000),
+            gas_limit_overrides: GasLimitOverrides {
+                registrations: NonZeroU64::new(30_000_000),
+                proposer_preferences: NonZeroU64::new(30_000_000),
+            },
             gas_limit_schedule: GasLimitSchedule::default(),
         }
     }
@@ -770,7 +774,7 @@ impl ValidatorStoreTestHarness {
             genesis_validators_root,
             None, // impostor mode: no RSA decryption needed
             fork_schedule,
-            options.gas_limit_override,
+            options.gas_limit_overrides,
             options.gas_limit_schedule,
             None,
             false,

@@ -284,12 +284,19 @@ Payload Building Options:
                Disable the latency measurement service.
 
          --gas-limit <INTEGER>
-               Target gas limit for all validators managed by this operator.
-               Before Gloas, validator registrations default to 36000000. For
-               Gloas proposer preferences, omission or zero uses the SSV
-               network's schedule for the proposal epoch, with 36000000 as the
-               fallback. An explicit positive value overrides the schedule and
-               must match the committee's target for threshold signing.
+               Target gas limit of validator registrations for all validators
+               managed by this operator, 36000000 if omitted or zero.
+               Registrations stop at the Gloas (ePBS) fork; from then on this
+               flag has no effect and --gas-limit-epbs applies, with no
+               fallback between them.
+
+         --gas-limit-epbs <INTEGER>
+               Counterpart of --gas-limit applied from the Gloas (ePBS) fork
+               onward: target gas limit of proposer preferences. Omission or
+               zero uses the SSV network's schedule for the proposal epoch,
+               with 36000000 as the fallback. An explicit positive value
+               overrides the schedule and must match the committee's target for
+               threshold signing.
 
          --legacy-proposer-round-timeout
                Restore the pre-SIP-102 2s proposer QBFT round timeout instead

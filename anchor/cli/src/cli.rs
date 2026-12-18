@@ -469,14 +469,25 @@ pub struct PayloadBuildingOptions {
     #[clap(
         long,
         value_name = "INTEGER",
-        help = "Target gas limit for all validators managed by this operator. Before Gloas, \
-                validator registrations default to 36000000. For Gloas proposer preferences, \
-                omission or zero uses the SSV network's schedule for the proposal epoch, \
-                with 36000000 as the fallback. An explicit positive value overrides the schedule \
-                and must match the committee's target for threshold signing.",
+        help = "Target gas limit of validator registrations for all validators managed by this \
+                operator, 36000000 if omitted or zero. Registrations stop at the Gloas (ePBS) fork; \
+                from then on this flag has no effect and --gas-limit-epbs applies, with no \
+                fallback between them.",
         display_order = 0
     )]
     pub gas_limit: Option<u64>,
+
+    #[clap(
+        long,
+        value_name = "INTEGER",
+        help = "Counterpart of --gas-limit applied from the Gloas (ePBS) fork onward: target \
+                gas limit of proposer preferences. Omission or zero uses the SSV network's \
+                schedule for the proposal epoch, with 36000000 as the fallback. An explicit \
+                positive value overrides the schedule and must match the committee's target \
+                for threshold signing.",
+        display_order = 0
+    )]
+    pub gas_limit_epbs: Option<u64>,
 
     #[clap(
         long,
@@ -709,6 +720,23 @@ mod tests {
         ] {
             let options = PayloadBuildingOptions::try_parse_from(args).unwrap();
             assert_eq!(options.gas_limit, expected);
+            assert_eq!(options.gas_limit_epbs, None);
+        }
+    }
+
+    #[test]
+    fn gas_limit_epbs_distinguishes_omission_from_explicit_values() {
+        for (args, expected) in [
+            (vec!["anchor"], None),
+            (
+                vec!["anchor", "--gas-limit-epbs", "36000000"],
+                Some(36_000_000),
+            ),
+            (vec!["anchor", "--gas-limit-epbs", "0"], Some(0)),
+        ] {
+            let options = PayloadBuildingOptions::try_parse_from(args).unwrap();
+            assert_eq!(options.gas_limit_epbs, expected);
+            assert_eq!(options.gas_limit, None);
         }
     }
 }

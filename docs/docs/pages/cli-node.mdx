@@ -52,7 +52,18 @@ Use the same schedule across the committee.
 
 On networks with Gloas scheduled, compare the startup `Proposer preference gas limit` log across
 operators for the same proposal epoch. An empty schedule shows zero entries and uses the 36M
-fallback unless the operator sets a nonzero override.
+fallback unless the operator sets a nonzero `--gas-limit-epbs`.
+
+### Gas limit flags across the Gloas fork
+
+`--gas-limit` sets the target gas limit of validator registrations, which stop at the Gloas fork.
+`--gas-limit-epbs` overrides the target gas limit of the proposer preferences that replace them.
+Neither flag falls back to the other, and zero means unset for both. They correspond to
+`ExperimentalGasLimit` and `ExperimentalGasLimitEPBS` in the SSV node.
+
+Leave `--gas-limit-epbs` unset to follow the schedule. Set it only when the operators in the
+committee, on either client, use the same value: a preference is published only if enough of
+them sign the same target. Anchor warns at startup when the value differs from the schedule.
 
 Lighthouse may also log a gas limit advisory based on the Ethereum chain config. Anchor selects
 the signed target from the operator override and the SSV schedule.

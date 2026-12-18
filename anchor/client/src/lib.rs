@@ -57,7 +57,7 @@ use tokio::{
     time::{Instant, interval, sleep},
 };
 use tracing::{debug, error, info, warn};
-use types::{Epoch, EthSpec, GasLimitSchedule, Hash256, Slot};
+use types::{Epoch, EthSpec, GasLimitSchedule, GasLimitScheduleEntry, Hash256, Slot};
 use validator_metrics::set_gauge;
 use validator_services::{
     attestation_service::AttestationServiceBuilder,
@@ -101,27 +101,39 @@ const MAX_PAYLOAD_AVAILABLE_EVENT_QUEUE_LEN: usize = 1_024;
 
 pub struct Client {}
 
-fn warn_gas_limit_above_schedule(
+/// The schedule entry `--gas-limit-epbs` differs from: the one in force at `epoch`, otherwise
+/// the earliest upcoming one.
+fn differing_schedule_entry(
     configured_gas_limit: u64,
     schedule: &GasLimitSchedule,
     epoch: Epoch,
-) {
-    let exceeded = schedule
+) -> Option<&GasLimitScheduleEntry> {
+    schedule
         .entry_for_epoch(epoch)
-        .filter(|entry| configured_gas_limit > entry.gas_limit)
+        .filter(|entry| configured_gas_limit != entry.gas_limit)
         .or_else(|| {
+            // Entries are stored latest first, so the reverse walk finds the earliest.
             schedule
                 .as_vec()
                 .iter()
                 .rev()
-                .find(|entry| entry.epoch > epoch && configured_gas_limit > entry.gas_limit)
-        });
-    if let Some(entry) = exceeded {
+                .find(|entry| entry.epoch > epoch && configured_gas_limit != entry.gas_limit)
+        })
+}
+
+fn warn_gas_limit_differs_from_schedule(
+    configured_gas_limit: u64,
+    schedule: &GasLimitSchedule,
+    epoch: Epoch,
+) {
+    if let Some(entry) = differing_schedule_entry(configured_gas_limit, schedule, epoch) {
         warn!(
             configured_gas_limit,
             scheduled_gas_limit = entry.gas_limit,
             activation_epoch = %entry.epoch,
-            "Configured gas limit exceeds the SSV schedule; honoring the override"
+            "--gas-limit-epbs differs from the SSV schedule; honoring the override. Proposer \
+             preferences are published only if enough operators in the committee sign the \
+             same value"
         );
     }
 }
@@ -694,7 +706,7 @@ impl Client {
             genesis_validators_root,
             config.impostor.is_none().then_some(key),
             fork_schedule.clone(),
-            config.gas_limit_override,
+            config.gas_limit_overrides,
             gas_limit_schedule.clone(),
             config.builder_boost_factor,
             config.prefer_builder_proposals,
@@ -928,11 +940,26 @@ impl Client {
             if let (Some(slot), Some(gloas_epoch)) =
                 (slot_clock.now_or_genesis(), spec.gloas_fork_epoch)
             {
-                let first_relevant_epoch = slot.epoch(E::slots_per_epoch()).max(gloas_epoch);
+                let current_epoch = slot.epoch(E::slots_per_epoch());
+                let first_relevant_epoch = current_epoch.max(gloas_epoch);
                 validator_store.log_proposer_preference_gas_limit(first_relevant_epoch);
-                if let Some(override_limit) = config.gas_limit_override {
-                    warn_gas_limit_above_schedule(
-                        override_limit,
+                // Checked against the current epoch, so a node started before the fork stays
+                // quiet.
+                if let Some(registration_limit) = config.gas_limit_overrides.registrations
+                    && current_epoch >= gloas_epoch
+                {
+                    warn!(
+                        configured_gas_limit = registration_limit.get(),
+                        scheduled_gas_limit = gas_limit_schedule.gas_limit_for_epoch(current_epoch),
+                        "--gas-limit has no effect from the Gloas fork on: it applies only to \
+                         validator registrations. Proposer preferences follow the SSV schedule \
+                         unless --gas-limit-epbs is set; set it only to keep an override that \
+                         every operator in the committee shares"
+                    );
+                }
+                if let Some(override_limit) = config.gas_limit_overrides.proposer_preferences {
+                    warn_gas_limit_differs_from_schedule(
+                        override_limit.get(),
                         gas_limit_schedule,
                         first_relevant_epoch,
                     );
@@ -1295,5 +1322,79 @@ mod local_proposer_tests {
 
         // Assert: the existing lookup reads the current cache, not a startup snapshot.
         assert!(lookup(DUTY_SLOT, &validator_x));
+    }
+}
+
+#[cfg(test)]
+mod differing_schedule_entry_tests {
+    use super::*;
+
+    #[test]
+    fn differing_schedule_entry_prefers_entry_in_force_then_earliest_upcoming() {
+        const CONFIGURED: u64 = 100_000_000;
+        const LOWER: u64 = 90_000_000;
+        const HIGHER: u64 = 200_000_000;
+        const HIGHEST: u64 = 300_000_000;
+        // Every case is evaluated at this epoch, between the entries at 10 and 20.
+        let epoch = Epoch::new(15);
+
+        // An entry as (epoch, gas limit).
+        type Entry = (u64, u64);
+        // (case, configured gas limit, schedule, expected entry)
+        let cases: [(&str, u64, &[Entry], Option<Entry>); 8] = [
+            ("equal to current", CONFIGURED, &[(10, CONFIGURED)], None),
+            (
+                "below current",
+                CONFIGURED,
+                &[(10, HIGHER)],
+                Some((10, HIGHER)),
+            ),
+            (
+                "above current",
+                CONFIGURED,
+                &[(10, LOWER)],
+                Some((10, LOWER)),
+            ),
+            (
+                "equal to current, later entry differs",
+                CONFIGURED,
+                &[(10, CONFIGURED), (20, HIGHER)],
+                Some((20, HIGHER)),
+            ),
+            (
+                "two upcoming entries differ",
+                CONFIGURED,
+                &[(10, CONFIGURED), (20, HIGHER), (30, HIGHEST)],
+                Some((20, HIGHER)),
+            ),
+            (
+                "upcoming entry equal, later one differs",
+                CONFIGURED,
+                &[(10, CONFIGURED), (20, CONFIGURED), (30, HIGHEST)],
+                Some((30, HIGHEST)),
+            ),
+            ("empty schedule", CONFIGURED, &[], None),
+            (
+                "before the first entry, which differs",
+                CONFIGURED,
+                &[(20, HIGHER)],
+                Some((20, HIGHER)),
+            ),
+        ];
+
+        for (case, configured_gas_limit, entries, expected) in cases {
+            let entry = |&(epoch, gas_limit): &Entry| GasLimitScheduleEntry {
+                epoch: Epoch::new(epoch),
+                gas_limit,
+            };
+            let schedule = GasLimitSchedule::new(entries.iter().map(entry).collect());
+            let expected = expected.as_ref().map(entry);
+
+            assert_eq!(
+                differing_schedule_entry(configured_gas_limit, &schedule, epoch),
+                expected.as_ref(),
+                "{case}"
+            );
+        }
     }
 }
