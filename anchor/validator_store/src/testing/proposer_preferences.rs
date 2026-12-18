@@ -17,6 +17,7 @@
 //! is covered by signature_collector's own tests; asserting `metadata.slot` therefore pins the
 //! input to that copy.
 use std::{
+    num::NonZeroU64,
     sync::{Arc, LazyLock},
     task::Poll,
     time::Duration,
@@ -36,7 +37,7 @@ use types::{
 use validator_store::ValidatorStore;
 
 use super::common::*;
-use crate::{Error, SpecificError};
+use crate::{Error, GasLimitOverrides, SpecificError};
 
 /// Non-zero so a correctly echoed beacon index is distinguishable from an accidental default 0.
 const STARTING_VALIDATOR_INDEX: usize = 5;
@@ -353,7 +354,10 @@ async fn proposer_preferences_gas_schedule_uses_proposal_epoch_across_gloas() {
         OperatorId(1),
         HarnessOptions {
             spec,
-            gas_limit_epbs_override: None,
+            gas_limit_overrides: GasLimitOverrides {
+                registrations: NonZeroU64::new(30_000_000),
+                proposer_preferences: None,
+            },
             gas_limit_schedule: GasLimitSchedule::new(vec![
                 GasLimitScheduleEntry {
                     epoch: first_gloas_epoch - 1,
@@ -463,29 +467,20 @@ async fn proposer_preferences_gas_overrides_are_independent_of_legacy_proposal_d
             epoch,
             gas_limit: 80_000_000,
         }]);
-    for (
-        gas_limit_override,
-        gas_limit_epbs_override,
-        has_schedule,
-        expected_legacy,
-        expected_preference,
-    ) in [
-        (None, None, false, 36_000_000, 36_000_000),
-        (None, None, true, 36_000_000, scheduled),
-        (Some(60_000_000), None, true, 60_000_000, scheduled),
-        (None, Some(60_000_000), true, 36_000_000, 60_000_000),
-        (
-            Some(60_000_000),
-            Some(36_000_000),
-            true,
-            60_000_000,
-            36_000_000,
-        ),
-        (None, Some(0), true, 36_000_000, scheduled),
-        (None, Some(0), false, 36_000_000, 36_000_000),
-        (Some(0), None, true, 36_000_000, scheduled),
-        (None, Some(300_000_000), true, 36_000_000, 300_000_000),
+    // (registrations override, proposer preferences override, schedule present, expected
+    // registration gas limit, expected proposer preference gas limit); zero means no override.
+    for (registrations, proposer_preferences, has_schedule, expected_legacy, expected_preference) in [
+        (0, 0, false, 36_000_000, 36_000_000),
+        (0, 0, true, 36_000_000, scheduled),
+        (60_000_000, 0, true, 60_000_000, scheduled),
+        (0, 60_000_000, true, 36_000_000, 60_000_000),
+        (60_000_000, 36_000_000, true, 60_000_000, 36_000_000),
+        (0, 300_000_000, true, 36_000_000, 300_000_000),
     ] {
+        let gas_limit_overrides = GasLimitOverrides {
+            registrations: NonZeroU64::new(registrations),
+            proposer_preferences: NonZeroU64::new(proposer_preferences),
+        };
         let schedule = if has_schedule {
             GasLimitSchedule::new(vec![GasLimitScheduleEntry {
                 epoch,
@@ -501,8 +496,7 @@ async fn proposer_preferences_gas_overrides_are_independent_of_legacy_proposal_d
             OperatorId(1),
             HarnessOptions {
                 spec: Arc::clone(&spec),
-                gas_limit_override,
-                gas_limit_epbs_override,
+                gas_limit_overrides,
                 gas_limit_schedule: schedule,
                 ..Default::default()
             },
@@ -516,7 +510,7 @@ async fn proposer_preferences_gas_overrides_are_independent_of_legacy_proposal_d
         assert_eq!(
             store.proposal_data(&pubkey).unwrap().gas_limit,
             expected_legacy,
-            "overrides {gas_limit_override:?} {gas_limit_epbs_override:?} schedule {has_schedule}"
+            "{gas_limit_overrides:?} schedule {has_schedule}"
         );
         assert_eq!(
             store
@@ -524,7 +518,7 @@ async fn proposer_preferences_gas_overrides_are_independent_of_legacy_proposal_d
                 .unwrap()
                 .gas_limit,
             expected_preference,
-            "overrides {gas_limit_override:?} {gas_limit_epbs_override:?} schedule {has_schedule}"
+            "{gas_limit_overrides:?} schedule {has_schedule}"
         );
     }
 }

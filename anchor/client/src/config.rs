@@ -1,9 +1,9 @@
 // use crate::{http_api, http_metrics};
 // use clap_utils::{flags::DISABLE_MALLOC_TUNING_FLAG, parse_optional, parse_required};
 
-use std::{net::IpAddr, path::PathBuf, time::Duration};
+use std::{net::IpAddr, num::NonZeroU64, path::PathBuf, time::Duration};
 
-use anchor_validator_store::ProposerDelays;
+use anchor_validator_store::{GasLimitOverrides, ProposerDelays};
 use beacon_node_fallback::{ApiTopic, beacon_node_health::BeaconNodeSyncDistanceTiers};
 use cli::{NetworkOptions, Node};
 use global_config::{GlobalConfig, defaults::DEFAULT_NODE_ENDPOINTS};
@@ -132,10 +132,8 @@ pub struct Config {
     pub disable_slashing_protection: bool,
     /// Act as impostor
     pub impostor: Option<OperatorId>,
-    /// Explicit operator gas limit for pre-Gloas validator registrations.
-    pub gas_limit_override: Option<u64>,
-    /// Explicit operator gas limit for Gloas proposer preferences.
-    pub gas_limit_epbs_override: Option<u64>,
+    /// Explicit operator gas limits; zero on the CLI means unset.
+    pub gas_limit_overrides: GasLimitOverrides,
     /// Block boost factor
     pub builder_boost_factor: Option<u64>,
     /// Should external payloads always be preferred
@@ -207,8 +205,7 @@ impl Config {
             prefer_builder_proposals: false,
             proposer_delays: ProposerDelays::default(),
             proposer_round_timeout: PROPOSER_ROUND_TIMEOUT,
-            gas_limit_override: None,
-            gas_limit_epbs_override: None,
+            gas_limit_overrides: GasLimitOverrides::default(),
             disable_latency_measurement_service: false,
             enable_beacon_head_monitor: true,
             enable_payload_available_monitor: true,
@@ -325,8 +322,16 @@ pub fn from_cli(mut cli_args: Node, global_config: GlobalConfig) -> Result<Confi
         );
     }
 
-    config.gas_limit_override = cli_args.payload_building_options.gas_limit;
-    config.gas_limit_epbs_override = cli_args.payload_building_options.gas_limit_epbs;
+    config.gas_limit_overrides = GasLimitOverrides {
+        registrations: cli_args
+            .payload_building_options
+            .gas_limit
+            .and_then(NonZeroU64::new),
+        proposer_preferences: cli_args
+            .payload_building_options
+            .gas_limit_epbs
+            .and_then(NonZeroU64::new),
+    };
 
     let allow_dangerous_proposer_delay = cli_args
         .payload_building_options
@@ -698,6 +703,45 @@ mod tests {
         std::fs::write(stage.path().join("glamsterdam_epoch.txt"), "14").unwrap();
         assert_eq!(epoch(stage_args, &[]), Some(14));
         assert_eq!(epoch(stage_args, &["--glamsterdam-epoch", "0"]), Some(0));
+    }
+
+    /// Pins which flag feeds which override, and that zero on either flag means unset. This is
+    /// the only place a zero is dropped; the validator store cannot represent one.
+    #[test]
+    fn node_cli_gas_limit_flags_map_to_their_own_overrides() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let overrides = |node_flags: &[&str]| {
+            let args = ["anchor", "--data-dir", data_dir.path().to_str().unwrap()]
+                .into_iter()
+                .chain(["--network", "hoodi", "node"])
+                .chain(node_flags.iter().copied());
+            let cli = Cli::try_parse_from(args).unwrap();
+            let global = GlobalConfig::try_from(&cli.global_flags).unwrap();
+            let AnchorSubcommands::Node(node) = cli.subcommand else {
+                unreachable!()
+            };
+            let overrides = from_cli(*node, global).unwrap().gas_limit_overrides;
+            (overrides.registrations, overrides.proposer_preferences)
+        };
+        let limit = NonZeroU64::new;
+
+        assert_eq!(overrides(&[]), (None, None));
+        assert_eq!(
+            overrides(&["--gas-limit", "60000000"]),
+            (limit(60_000_000), None)
+        );
+        assert_eq!(
+            overrides(&["--gas-limit-epbs", "36000000"]),
+            (None, limit(36_000_000))
+        );
+        assert_eq!(
+            overrides(&["--gas-limit", "60000000", "--gas-limit-epbs", "36000000"]),
+            (limit(60_000_000), limit(36_000_000))
+        );
+        assert_eq!(
+            overrides(&["--gas-limit", "0", "--gas-limit-epbs", "0"]),
+            (None, None)
+        );
     }
 
     #[test]

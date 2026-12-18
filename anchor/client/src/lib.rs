@@ -101,16 +101,13 @@ const MAX_PAYLOAD_AVAILABLE_EVENT_QUEUE_LEN: usize = 1_024;
 
 pub struct Client {}
 
-/// The schedule entry a nonzero `--gas-limit-epbs` differs from: the one in force at `epoch`,
-/// otherwise the earliest upcoming one. Zero is not an override.
+/// The schedule entry `--gas-limit-epbs` differs from: the one in force at `epoch`, otherwise
+/// the earliest upcoming one.
 fn differing_schedule_entry(
     configured_gas_limit: u64,
     schedule: &GasLimitSchedule,
     epoch: Epoch,
 ) -> Option<&GasLimitScheduleEntry> {
-    if configured_gas_limit == 0 {
-        return None;
-    }
     schedule
         .entry_for_epoch(epoch)
         .filter(|entry| configured_gas_limit != entry.gas_limit)
@@ -139,17 +136,6 @@ fn warn_gas_limit_differs_from_schedule(
              same value"
         );
     }
-}
-
-/// Whether `--gas-limit` is set on a node that starts at or past the Gloas fork, where it no
-/// longer applies: registrations stop at the fork and proposer preferences read
-/// `--gas-limit-epbs`.
-fn pre_gloas_gas_limit_ignored(
-    configured_gas_limit: Option<u64>,
-    current_epoch: Epoch,
-    gloas_epoch: Epoch,
-) -> bool {
-    configured_gas_limit.is_some_and(|limit| limit != 0) && current_epoch >= gloas_epoch
 }
 
 fn local_proposer_assignment_at_slot(
@@ -720,8 +706,7 @@ impl Client {
             genesis_validators_root,
             config.impostor.is_none().then_some(key),
             fork_schedule.clone(),
-            config.gas_limit_override,
-            config.gas_limit_epbs_override,
+            config.gas_limit_overrides,
             gas_limit_schedule.clone(),
             config.builder_boost_factor,
             config.prefer_builder_proposals,
@@ -958,13 +943,13 @@ impl Client {
                 let current_epoch = slot.epoch(E::slots_per_epoch());
                 let first_relevant_epoch = current_epoch.max(gloas_epoch);
                 validator_store.log_proposer_preference_gas_limit(first_relevant_epoch);
-                if pre_gloas_gas_limit_ignored(
-                    config.gas_limit_override,
-                    current_epoch,
-                    gloas_epoch,
-                ) {
+                // Checked against the current epoch, so a node started before the fork stays
+                // quiet.
+                if let Some(registration_limit) = config.gas_limit_overrides.registrations
+                    && current_epoch >= gloas_epoch
+                {
                     warn!(
-                        configured_gas_limit = config.gas_limit_override,
+                        configured_gas_limit = registration_limit.get(),
                         scheduled_gas_limit = gas_limit_schedule.gas_limit_for_epoch(current_epoch),
                         "--gas-limit has no effect from the Gloas fork on: it applies only to \
                          validator registrations. Proposer preferences follow the SSV schedule \
@@ -972,9 +957,9 @@ impl Client {
                          every operator in the committee shares"
                     );
                 }
-                if let Some(override_limit) = config.gas_limit_epbs_override {
+                if let Some(override_limit) = config.gas_limit_overrides.proposer_preferences {
                     warn_gas_limit_differs_from_schedule(
-                        override_limit,
+                        override_limit.get(),
                         gas_limit_schedule,
                         first_relevant_epoch,
                     );
@@ -1341,31 +1326,6 @@ mod local_proposer_tests {
 }
 
 #[cfg(test)]
-mod pre_gloas_gas_limit_tests {
-    use super::*;
-
-    #[test]
-    fn pre_gloas_gas_limit_ignored_only_for_nonzero_limit_from_gloas() {
-        let gloas_epoch = Epoch::new(10);
-        for (configured_gas_limit, expected_from_gloas) in
-            [(None, false), (Some(0), false), (Some(60_000_000), true)]
-        {
-            for (current_epoch, from_gloas) in [
-                (gloas_epoch - 1, false),
-                (gloas_epoch, true),
-                (gloas_epoch + 1, true),
-            ] {
-                assert_eq!(
-                    pre_gloas_gas_limit_ignored(configured_gas_limit, current_epoch, gloas_epoch),
-                    from_gloas && expected_from_gloas,
-                    "gas limit {configured_gas_limit:?} at epoch {current_epoch}"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod differing_schedule_entry_tests {
     use super::*;
 
@@ -1381,8 +1341,7 @@ mod differing_schedule_entry_tests {
         // An entry as (epoch, gas limit).
         type Entry = (u64, u64);
         // (case, configured gas limit, schedule, expected entry)
-        let cases: [(&str, u64, &[Entry], Option<Entry>); 9] = [
-            ("zero is not an override", 0, &[(10, HIGHER)], None),
+        let cases: [(&str, u64, &[Entry], Option<Entry>); 8] = [
             ("equal to current", CONFIGURED, &[(10, CONFIGURED)], None),
             (
                 "below current",
