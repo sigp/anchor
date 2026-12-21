@@ -42,7 +42,7 @@ use tokio::{
     task,
     time::sleep,
 };
-use tracing::{Instrument, debug_span, error, trace, warn};
+use tracing::{Instrument, debug, debug_span, error, trace, warn};
 use types::{Hash256, Slot, SyncSubnetId};
 
 const COLLECTOR_NAME: &str = "signature_collector";
@@ -1587,7 +1587,7 @@ impl SignatureCollectorState {
 
         for notifier in mem::take(&mut self.notifiers) {
             if notifier.send(Arc::clone(&signature)).is_err() {
-                warn!("Callback dropped, signature is no longer relevant");
+                debug!("Signature waiter dropped; reconstructed signature cached");
             }
         }
         self.full_signature = Some(signature);

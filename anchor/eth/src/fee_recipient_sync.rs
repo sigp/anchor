@@ -18,6 +18,21 @@ use crate::{
     sync::{BATCH_SIZE, FOLLOW_DISTANCE, LogRequestTimeout, SYNC_RECHECK_INTERVAL, SsvEventSyncer},
 };
 
+/// Why a pass over the execution endpoints did not sync.
+#[derive(Debug)]
+enum Stall {
+    /// The endpoint's safe head is one block short of the registry. The registry follows
+    /// WebSocket headers and this syncer polls over HTTP, so a poll can land between the two.
+    OneBlockShort,
+    Failed(ExecutionError),
+}
+
+impl From<ExecutionError> for Stall {
+    fn from(error: ExecutionError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 pub(super) struct FeeRecipientSyncer {
     pub providers: Vec<RootProvider>,
     pub db: Arc<NetworkDatabase>,
@@ -31,29 +46,39 @@ impl FeeRecipientSyncer {
             match self.sync_range().await {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(error) => warn!(%error, "Fee recipient history sync failed, retrying"),
+                Err(Stall::OneBlockShort) => {
+                    debug!("Fee recipient endpoint is one block behind the registry, retrying")
+                }
+                Err(Stall::Failed(error)) => {
+                    warn!(%error, "Fee recipient history sync failed, retrying")
+                }
             }
             sleep(SYNC_RECHECK_INTERVAL).await;
         }
     }
 
-    async fn sync_range(&mut self) -> Result<bool, ExecutionError> {
+    async fn sync_range(&mut self) -> Result<bool, Stall> {
         let mut last_error = None;
+        let mut one_block_short = false;
         for _ in 0..self.providers.len() {
             match self.sync_range_from(&self.providers[0]).await {
                 Ok(progress) => return Ok(progress),
-                Err(error) => {
-                    last_error = Some(error);
-                    self.providers.rotate_left(1);
-                }
+                Err(Stall::OneBlockShort) => one_block_short = true,
+                Err(Stall::Failed(error)) => last_error = Some(error),
             }
+            self.providers.rotate_left(1);
         }
-        Err(last_error.unwrap_or_else(|| {
-            ExecutionError::SyncError("No execution endpoints for fee recipient history".into())
-        }))
+        // A failed endpoint is reported even if another one was only a block short.
+        Err(match last_error {
+            Some(error) => Stall::Failed(error),
+            None if one_block_short => Stall::OneBlockShort,
+            None => Stall::Failed(ExecutionError::SyncError(
+                "No execution endpoints for fee recipient history".into(),
+            )),
+        })
     }
 
-    async fn sync_range_from(&self, provider: &RootProvider) -> Result<bool, ExecutionError> {
+    async fn sync_range_from(&self, provider: &RootProvider) -> Result<bool, Stall> {
         let previous = self
             .database(NetworkDatabase::fee_recipient_checkpoint)
             .await?;
@@ -63,7 +88,8 @@ impl FeeRecipientSyncer {
                 self.db.set_fee_recipient_checkpoint_verified(false);
                 return Err(ExecutionError::RpcError(format!(
                     "Fee recipient history head: {error}"
-                )));
+                ))
+                .into());
             }
         };
         let safe_head = head.checked_sub(FOLLOW_DISTANCE);
@@ -73,7 +99,8 @@ impl FeeRecipientSyncer {
                 return Err(ExecutionError::SyncError(format!(
                     "Fee recipient checkpoint {} is too close to execution head {head}",
                     checkpoint.block_number
-                )));
+                ))
+                .into());
             }
             if self
                 .rebuild_if_checkpoint_changed(provider, checkpoint)
@@ -91,14 +118,20 @@ impl FeeRecipientSyncer {
         if from > registry_head {
             return Ok(false);
         }
-        let target = safe_head
-            .filter(|head| *head >= from)
-            .ok_or_else(|| {
-                ExecutionError::SyncError(format!(
-                    "Fee recipient endpoint cannot index block {from} at execution head {head}"
-                ))
-            })?
-            .min(registry_head);
+        let Some(target) = safe_head.filter(|head| *head >= from) else {
+            // With a checkpoint the safe head is always `from - 1` here, so only the registry
+            // head shows whether the endpoint is one block behind or further.
+            let one_block_short = safe_head.is_some_and(|safe| safe + 1 == from);
+            return Err(if one_block_short && registry_head == from {
+                Stall::OneBlockShort
+            } else {
+                Stall::Failed(ExecutionError::SyncError(format!(
+                    "Fee recipient endpoint cannot index block {from} at execution head {head} \
+                     with registry head {registry_head}"
+                )))
+            });
+        };
+        let target = target.min(registry_head);
         let to = target.min(from.saturating_add(BATCH_SIZE - 1));
         let end = block_at(provider, to).await?;
         let logs = SsvEventSyncer::fetch_logs_with_timeout_policy(
@@ -125,7 +158,8 @@ impl FeeRecipientSyncer {
             if log.block_hash.map(|hash| hash.0) != Some(block.block_hash) {
                 return Err(ExecutionError::InvalidEvent(format!(
                     "Fee recipient log does not match execution block {number}"
-                )));
+                ))
+                .into());
             }
             let event = FeeRecipientAddressUpdated::decode_from_log(&log)?;
             changes.push(FeeRecipientChange {
@@ -142,7 +176,8 @@ impl FeeRecipientSyncer {
             self.db.set_fee_recipient_checkpoint_verified(false);
             return Err(ExecutionError::SyncError(format!(
                 "Execution block {to} changed while fetching fee events"
-            )));
+            ))
+            .into());
         }
         if let Some(checkpoint) = previous
             && self
@@ -430,5 +465,143 @@ mod tests {
             db.fee_recipient_checkpoint().unwrap().unwrap().block_number,
             2
         );
+    }
+
+    #[tokio::test]
+    async fn fee_sync_reports_one_block_short_only_if_every_endpoint_is_one_block_behind() {
+        struct Case {
+            name: &'static str,
+            checkpoint: bool,
+            deployment_block: u64,
+            registry_head: u64,
+            // The head each endpoint reports, or `None` if its head request fails.
+            heads: &'static [Option<u64>],
+            // Text of the reported failure, or `None` for `Stall::OneBlockShort`.
+            failure: Option<&'static str>,
+        }
+        const SHORT: Option<u64> = Some(1 + FOLLOW_DISTANCE);
+        const DOWN: &str = "endpoint down";
+        let cases = [
+            Case {
+                name: "one block short",
+                checkpoint: true,
+                deployment_block: 1,
+                registry_head: 2,
+                heads: &[SHORT],
+                failure: None,
+            },
+            Case {
+                name: "registry two blocks ahead",
+                checkpoint: true,
+                deployment_block: 1,
+                registry_head: 3,
+                heads: &[SHORT],
+                failure: Some("with registry head 3"),
+            },
+            Case {
+                name: "no checkpoint and safe head far behind",
+                checkpoint: false,
+                deployment_block: 10,
+                registry_head: 10,
+                heads: &[Some(FOLLOW_DISTANCE)],
+                failure: Some("cannot index block 10"),
+            },
+            Case {
+                name: "no checkpoint and no safe head",
+                checkpoint: false,
+                deployment_block: 10,
+                registry_head: 10,
+                heads: &[Some(FOLLOW_DISTANCE - 1)],
+                failure: Some("cannot index block 10"),
+            },
+            Case {
+                name: "no checkpoint and one block short",
+                checkpoint: false,
+                deployment_block: 10,
+                registry_head: 10,
+                heads: &[Some(9 + FOLLOW_DISTANCE)],
+                failure: None,
+            },
+            Case {
+                name: "failure, then one block short",
+                checkpoint: true,
+                deployment_block: 1,
+                registry_head: 2,
+                heads: &[None, SHORT],
+                failure: Some(DOWN),
+            },
+            Case {
+                name: "one block short, then failure",
+                checkpoint: true,
+                deployment_block: 1,
+                registry_head: 2,
+                heads: &[SHORT, None],
+                failure: Some(DOWN),
+            },
+            Case {
+                name: "every endpoint one block short",
+                checkpoint: true,
+                deployment_block: 1,
+                registry_head: 2,
+                heads: &[SHORT, SHORT],
+                failure: None,
+            },
+        ];
+        let initial = block(1, 12);
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let asserters: Vec<_> = case.heads.iter().map(|_| Asserter::new()).collect();
+            let db = Arc::new(NetworkDatabase::new_in_memory(&random_rsa(), "test").unwrap());
+            let mut syncer = FeeRecipientSyncer {
+                providers: asserters
+                    .iter()
+                    .map(|asserter| RootProvider::new(RpcClient::mocked(asserter.clone())))
+                    .collect(),
+                db: db.clone(),
+                contract: Address::repeat_byte(1),
+                deployment_block: case.deployment_block,
+            };
+            let checkpoint = case.checkpoint.then_some(FeeRecipientCheckpoint {
+                block_number: 1,
+                block_hash: initial.header.hash.0,
+                block_timestamp: 12,
+            });
+            if let Some(checkpoint) = checkpoint {
+                db.commit_fee_recipient_range(None, checkpoint, &[])
+                    .unwrap();
+            }
+            set_registry_head(&db, case.registry_head);
+            for (asserter, head) in asserters.iter().zip(case.heads) {
+                let Some(head) = head else {
+                    asserter.push_failure_msg(DOWN);
+                    continue;
+                };
+                push_head(asserter, *head);
+                if case.checkpoint {
+                    asserter.push_success(&initial);
+                }
+            }
+
+            let result = syncer.sync_range().await;
+
+            let matched = match (&result, case.failure) {
+                (Err(Stall::OneBlockShort), None) => true,
+                (Err(Stall::Failed(error)), Some(text)) => error.to_string().contains(text),
+                _ => false,
+            };
+            // An endpoint that is one block short must still hand over to the next one.
+            let every_endpoint_tried = asserters
+                .iter()
+                .all(|asserter| asserter.read_q().is_empty());
+            let checkpoint_kept = db.fee_recipient_checkpoint().unwrap() == checkpoint;
+            if !matched || !every_endpoint_tried || !checkpoint_kept {
+                mismatches.push(format!(
+                    "{}: {result:?}, every endpoint tried: {every_endpoint_tried}, checkpoint \
+                     kept: {checkpoint_kept}",
+                    case.name
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 }
