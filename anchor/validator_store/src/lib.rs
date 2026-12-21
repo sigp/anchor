@@ -1402,7 +1402,11 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
         if metadata.voting_assignments.slot == slot {
             Ok(metadata)
         } else {
-            error!("Got newer metadata - performance issues?");
+            error!(
+                %slot,
+                published_slot = %metadata.voting_assignments.slot,
+                "Got newer metadata - performance issues?"
+            );
             Err(Error::SpecificError(SpecificError::Metadata))
         }
     }
@@ -2240,6 +2244,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             return Ok(vec![]);
         };
         let slot = first.slot;
+        let duty_block_root = first.beacon_block_root;
         let epoch = slot.epoch(E::slots_per_epoch());
 
         let voting_context = self.get_voting_context(slot).await?;
@@ -2260,6 +2265,25 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
                 &cluster.cluster_members,
             )
             .await?;
+
+        // The duty carries the head this node's beacon node reported; the cluster signs the
+        // decided root, which can be a different head.
+        if decided.block_root == duty_block_root {
+            debug!(
+                %slot,
+                ?committee_id,
+                decided_block_root = ?decided.block_root,
+                "Decided on sync committee message block root to sign"
+            );
+        } else {
+            info!(
+                %slot,
+                ?committee_id,
+                decided_block_root = ?decided.block_root,
+                ?duty_block_root,
+                "Decided block root differs from sync committee duty, signing decided root"
+            );
+        }
 
         // Prepare all validators (metadata already resolved by `group_by_committee`)
         let domain = self.get_domain(epoch, Domain::SyncCommittee);
@@ -2338,6 +2362,7 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
             return Ok(vec![]);
         };
         let slot = first_attestation.data.slot;
+        let duty_block_root = first_attestation.data.beacon_block_root;
 
         let voting_context_tx = self.get_voting_context(slot).await?;
         let validator_attestation_committees =
@@ -2394,6 +2419,25 @@ impl<T: SlotClock, E: EthSpec, C: ConsensusDecider<E> + 'static> AnchorValidator
                 &cluster.cluster_members,
             )
             .await?;
+
+        // The duty carries the head this node's beacon node reported; the cluster signs the
+        // decided root, which can be a different head.
+        if decided.block_root == duty_block_root {
+            debug!(
+                %slot,
+                ?committee_id,
+                decided_block_root = ?decided.block_root,
+                "Decided on attestation block root to sign"
+            );
+        } else {
+            info!(
+                %slot,
+                ?committee_id,
+                decided_block_root = ?decided.block_root,
+                ?duty_block_root,
+                "Decided block root differs from attestation duty, signing decided root"
+            );
+        }
 
         // Shared values for all validators in this committee
         let domain_hash = self.get_domain(decided.target.epoch, Domain::BeaconAttester);
