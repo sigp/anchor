@@ -341,6 +341,38 @@ pub(super) async fn run_aggregation_publisher<E: EthSpec, T: SlotClock, F: Futur
     }
 }
 
+/// The next slot and the time until it starts, taken from one clock sample so the two agree
+/// across a slot boundary.
+fn next_slot_and_delay<T: SlotClock>(slot_clock: &T) -> Option<(Slot, Duration)> {
+    let now = slot_clock.now_duration()?;
+    let next_slot = slot_clock.slot_of(now)? + 1;
+    let delay = slot_clock.start_of(next_slot)?.checked_sub(now)?;
+    Some((next_slot, delay))
+}
+
+/// Wait for a head event for `slot` or a later one, or until `deadline` has elapsed.
+///
+/// The boundary sleep runs on the monotonic timer and slots are read from the wall clock, so
+/// the sleep can end a few milliseconds before `slot` starts. `head_event_or_deadline` then
+/// accepts an event for the previous slot that is still queued (a beacon node can send two
+/// head events per block). Building that slot again overruns the boundary, and the next
+/// iteration sleeps past `slot` without publishing it (issue #1397).
+async fn head_event_from_slot_or_deadline<T: SlotClock>(
+    head_monitor_rx: &mut Option<broadcast::Receiver<HeadEvent>>,
+    slot_clock: &T,
+    slot: Slot,
+    deadline: Duration,
+) -> Option<HeadEvent> {
+    let deadline = Instant::now() + deadline;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = head_event_or_deadline(head_monitor_rx, slot_clock, remaining).await?;
+        if event.slot >= slot {
+            return Some(event);
+        }
+    }
+}
+
 impl<E: EthSpec, T: SlotClock + 'static> MetadataService<E, T> {
     pub fn new(
         duties_service: Arc<DutiesService<AnchorValidatorStore<T, E>, T>>,
@@ -408,18 +440,9 @@ impl<E: EthSpec, T: SlotClock + 'static> MetadataService<E, T> {
         executor.spawn(
             async move {
                 loop {
-                    let Some(duration_to_next_slot) =
-                        self_clone_phase2.slot_clock.duration_to_next_slot()
+                    let Some((next_slot, duration_to_next_slot)) =
+                        next_slot_and_delay(&self_clone_phase2.slot_clock)
                     else {
-                        error!("Failed to read slot clock");
-                        sleep(slot_duration).await;
-                        continue;
-                    };
-
-                    // We sleep into the next slot, so look up the deadline for that slot, not
-                    // the current one. Otherwise the tighter Gloas deadline would apply one
-                    // slot late at the fork boundary.
-                    let Some(next_slot) = self_clone_phase2.slot_clock.now().map(|s| s + 1) else {
                         error!("Failed to read slot clock");
                         sleep(slot_duration).await;
                         continue;
@@ -429,10 +452,14 @@ impl<E: EthSpec, T: SlotClock + 'static> MetadataService<E, T> {
                     // the slot we're about to attest in.
                     sleep(duration_to_next_slot).await;
 
+                    // The wait below is for `next_slot`, so look up the deadline for that slot,
+                    // not the one the loop started in. Otherwise the tighter Gloas deadline would
+                    // apply one slot late at the fork boundary.
                     let fallback = self_clone_phase2.spec.get_attestation_due::<E>(next_slot);
-                    let head_event = head_event_or_deadline(
+                    let head_event = head_event_from_slot_or_deadline(
                         &mut head_monitor_rx,
                         &self_clone_phase2.slot_clock,
+                        next_slot,
                         fallback,
                     )
                     .await;
@@ -3026,5 +3053,300 @@ mod tests {
             .map(|offset| Slot::new(TEST_SLOT + offset))
             .collect();
         assert_eq!(published.lock().as_slice(), expected);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════════════
+    // Voting context trigger tests
+    //
+    // Same split as above: the virtual timer runs the boundary sleep and the head event
+    // deadline, the manual slot clock is the wall clock that slots are read from.
+    // ═══════════════════════════════════════════════════════════════════════════════════
+
+    /// Stand-in for the attestation deadline the voting context loop passes in.
+    const HEAD_EVENT_DEADLINE: Duration = Duration::from_secs(4);
+    /// How long after the early wake a stale head event arrives. Shorter than
+    /// `WALL_CLOCK_LAG`, so the wall clock still reads the previous slot.
+    const STALE_EVENT_DELAY: Duration = Duration::from_millis(1);
+    /// Distance from the slot boundary in the near-boundary cases.
+    const BOUNDARY_MARGIN: Duration = Duration::from_millis(1);
+    /// How far `TickingSlotClock` moves on each read. Longer than `BOUNDARY_MARGIN`, so a
+    /// second read lands in the next slot.
+    const CLOCK_TICK: Duration = Duration::from_millis(2);
+    const HEAD_EVENT_CHANNEL_CAPACITY: usize = 8;
+
+    /// A slot clock at the instant the boundary sleep into `TEST_SLOT + 1` wakes early: the
+    /// wall clock is `WALL_CLOCK_LAG` short of the boundary and still reads `TEST_SLOT`.
+    fn make_early_wake_slot_clock() -> ManualSlotClock {
+        let slot_clock = make_test_slot_clock();
+        slot_clock.advance_time(SLOT_DURATION - WALL_CLOCK_LAG);
+        slot_clock
+    }
+
+    /// Spawn the wait for a head event from `slot` onwards. The task reports the slot of the
+    /// event it resolved with (`None` for the deadline) and the virtual time the wait took.
+    async fn spawn_head_event_wait(
+        mut head_monitor_rx: Option<broadcast::Receiver<HeadEvent>>,
+        slot_clock: &ManualSlotClock,
+        slot: u64,
+    ) -> tokio::task::JoinHandle<(Option<Slot>, Duration)> {
+        let slot_clock = slot_clock.clone();
+        let wait = tokio::spawn(async move {
+            let started = Instant::now();
+            let event = head_event_from_slot_or_deadline(
+                &mut head_monitor_rx,
+                &slot_clock,
+                Slot::new(slot),
+                HEAD_EVENT_DEADLINE,
+            )
+            .await;
+            (event.map(|event| event.slot), started.elapsed())
+        });
+        // Let the wait read anything already queued before either clock moves.
+        tokio::task::yield_now().await;
+        wait
+    }
+
+    /// Regression test for issue #1397.
+    ///
+    /// A boundary sleep that wakes a few milliseconds before the wall clock reaches the
+    /// slot boundary used to accept a head event for the previous slot that was still
+    /// queued, because that slot is what the wall clock read. The previous slot was then
+    /// built again and the new slot was never published.
+    #[tokio::test(start_paused = true)]
+    async fn early_wake_skips_queued_head_event_for_previous_slot() {
+        // Arrange: early wake, with a second head event for the previous slot still queued.
+        let slot_clock = make_early_wake_slot_clock();
+        let (head_tx, head_rx) = broadcast::channel(HEAD_EVENT_CHANNEL_CAPACITY);
+        head_tx
+            .send(make_head_event(TEST_SLOT))
+            .expect("the head event receiver is alive");
+
+        // Act: wait for the new slot's head event.
+        let wait = spawn_head_event_wait(Some(head_rx), &slot_clock, TEST_SLOT + 1).await;
+
+        assert!(
+            !wait.is_finished(),
+            "returning the queued event would build slot {TEST_SLOT} again"
+        );
+
+        // The wall clock crosses the boundary and the new slot's block arrives.
+        advance_in_lockstep(&slot_clock, WALL_CLOCK_LAG).await;
+        head_tx
+            .send(make_head_event(TEST_SLOT + 1))
+            .expect("the head event receiver is alive");
+        let (event_slot, _) = wait.await.expect("the wait does not panic");
+
+        // Assert: the wait resolves with the new slot's event.
+        assert_eq!(
+            event_slot,
+            Some(Slot::new(TEST_SLOT + 1)),
+            "an early wake must still trigger on the new slot's head event"
+        );
+    }
+
+    /// A skipped event must not buy extra time: the deadline is the attestation deadline of
+    /// the slot, measured from the wake, however many stale events arrive before it.
+    #[tokio::test(start_paused = true)]
+    async fn skipped_head_event_does_not_restart_the_deadline() {
+        // Arrange: early wake, with the wait already armed and nothing queued.
+        let slot_clock = make_early_wake_slot_clock();
+        let (head_tx, head_rx) = broadcast::channel(HEAD_EVENT_CHANNEL_CAPACITY);
+        let wait = spawn_head_event_wait(Some(head_rx), &slot_clock, TEST_SLOT + 1).await;
+
+        // Act: a head event for the previous slot arrives part way into the wait, while the
+        // wall clock still reads that slot, and nothing follows it.
+        advance_in_lockstep(&slot_clock, STALE_EVENT_DELAY).await;
+        head_tx
+            .send(make_head_event(TEST_SLOT))
+            .expect("the head event receiver is alive");
+        let (event_slot, waited) = wait.await.expect("the wait does not panic");
+
+        // Assert: the wait ends on the deadline it started with.
+        assert_eq!(event_slot, None, "the stale event must not be returned");
+        assert_eq!(
+            waited, HEAD_EVENT_DEADLINE,
+            "skipping an event must not move the deadline"
+        );
+    }
+
+    /// The slot passed in is a lower bound, not an exact match. If the task stalls and the
+    /// wall clock is already past that slot, the head event for the slot it reads now is
+    /// still the one to act on.
+    #[tokio::test(start_paused = true)]
+    async fn head_event_for_a_later_slot_is_returned() {
+        // Arrange: the wall clock reads the slot after the one waited for, and that slot's
+        // head event is queued.
+        let slot_clock = make_test_slot_clock();
+        slot_clock.advance_time(SLOT_DURATION);
+        let (head_tx, head_rx) = broadcast::channel(HEAD_EVENT_CHANNEL_CAPACITY);
+        head_tx
+            .send(make_head_event(TEST_SLOT + 1))
+            .expect("the head event receiver is alive");
+
+        // Act
+        let wait = spawn_head_event_wait(Some(head_rx), &slot_clock, TEST_SLOT).await;
+        let (event_slot, _) = wait.await.expect("the wait does not panic");
+
+        // Assert
+        assert_eq!(
+            event_slot,
+            Some(Slot::new(TEST_SLOT + 1)),
+            "an event for a later slot than the one waited for must be returned"
+        );
+    }
+
+    /// With head monitoring off, the wait is the plain deadline timer.
+    #[tokio::test(start_paused = true)]
+    async fn absent_head_monitor_waits_out_the_deadline() {
+        // Arrange
+        let slot_clock = make_test_slot_clock();
+
+        // Act
+        let wait = spawn_head_event_wait(None, &slot_clock, TEST_SLOT).await;
+        let (event_slot, waited) = wait.await.expect("the wait does not panic");
+
+        // Assert
+        assert_eq!(event_slot, None);
+        assert_eq!(waited, HEAD_EVENT_DEADLINE);
+    }
+
+    /// The next slot and the delay to it, across a slot boundary.
+    #[test]
+    fn next_slot_and_delay_across_a_boundary() {
+        // (case, time since the start of TEST_SLOT, expected next slot, expected delay)
+        let cases = [
+            (
+                "mid slot",
+                SLOT_DURATION / 2,
+                TEST_SLOT + 1,
+                SLOT_DURATION / 2,
+            ),
+            (
+                "just before the boundary",
+                SLOT_DURATION - BOUNDARY_MARGIN,
+                TEST_SLOT + 1,
+                BOUNDARY_MARGIN,
+            ),
+            (
+                "on the boundary",
+                SLOT_DURATION,
+                TEST_SLOT + 2,
+                SLOT_DURATION,
+            ),
+        ];
+
+        for (case, since_slot_start, next_slot, delay) in cases {
+            // Arrange
+            let slot_clock = make_test_slot_clock();
+            slot_clock.advance_time(since_slot_start);
+
+            // Act
+            let result = next_slot_and_delay(&slot_clock);
+
+            // Assert
+            assert_eq!(result, Some((Slot::new(next_slot), delay)), "{case}");
+        }
+    }
+
+    /// Before genesis there is no slot to count from, so the caller gets `None` and retries.
+    #[test]
+    fn next_slot_and_delay_is_none_before_genesis() {
+        // Arrange: genesis is one slot duration away.
+        let slot_clock = ManualSlotClock::new(Slot::new(0), SLOT_DURATION, SLOT_DURATION);
+        slot_clock.set_current_time(Duration::ZERO);
+
+        // Act
+        let result = next_slot_and_delay(&slot_clock);
+
+        // Assert
+        assert_eq!(result, None);
+    }
+
+    /// A wall clock that moves `CLOCK_TICK` forward after every read of the current time,
+    /// the way a real clock moves between two reads.
+    #[derive(Clone)]
+    struct TickingSlotClock(ManualSlotClock);
+
+    impl TickingSlotClock {
+        fn read<R>(&self, read: impl FnOnce(&ManualSlotClock) -> R) -> R {
+            let value = read(&self.0);
+            self.0.advance_time(CLOCK_TICK);
+            value
+        }
+    }
+
+    impl SlotClock for TickingSlotClock {
+        fn new(genesis_slot: Slot, genesis_duration: Duration, slot_duration: Duration) -> Self {
+            Self(ManualSlotClock::new(
+                genesis_slot,
+                genesis_duration,
+                slot_duration,
+            ))
+        }
+
+        fn now(&self) -> Option<Slot> {
+            self.read(SlotClock::now)
+        }
+
+        fn is_prior_to_genesis(&self) -> Option<bool> {
+            self.read(SlotClock::is_prior_to_genesis)
+        }
+
+        fn now_duration(&self) -> Option<Duration> {
+            self.read(SlotClock::now_duration)
+        }
+
+        fn slot_of(&self, now: Duration) -> Option<Slot> {
+            self.0.slot_of(now)
+        }
+
+        fn slot_duration(&self) -> Duration {
+            self.0.slot_duration()
+        }
+
+        fn duration_to_slot(&self, slot: Slot) -> Option<Duration> {
+            self.read(|clock| SlotClock::duration_to_slot(clock, slot))
+        }
+
+        fn duration_to_next_slot(&self) -> Option<Duration> {
+            self.read(SlotClock::duration_to_next_slot)
+        }
+
+        fn duration_to_next_epoch(&self, slots_per_epoch: u64) -> Option<Duration> {
+            self.read(|clock| clock.duration_to_next_epoch(slots_per_epoch))
+        }
+
+        fn start_of(&self, slot: Slot) -> Option<Duration> {
+            self.0.start_of(slot)
+        }
+
+        fn genesis_slot(&self) -> Slot {
+            self.0.genesis_slot()
+        }
+
+        fn genesis_duration(&self) -> Duration {
+            SlotClock::genesis_duration(&self.0)
+        }
+    }
+
+    /// The slot and the delay must describe the same boundary even when the wall clock
+    /// crosses it during the call. Two separate clock reads straddling the boundary would
+    /// pair the delay to one slot with the number of the slot after it, and the voting
+    /// context loop would then skip every head event of the slot it wakes in.
+    #[test]
+    fn next_slot_and_delay_agree_when_the_clock_crosses_a_boundary() {
+        // Arrange: just before the boundary, with any second read landing past it.
+        let slot_clock = TickingSlotClock(make_test_slot_clock());
+        slot_clock.0.advance_time(SLOT_DURATION - BOUNDARY_MARGIN);
+
+        // Act
+        let result = next_slot_and_delay(&slot_clock);
+
+        // Assert: both values come from the first read.
+        assert_eq!(
+            result,
+            Some((Slot::new(TEST_SLOT + 1), BOUNDARY_MARGIN)),
+            "the slot and the delay must come from one clock sample"
+        );
     }
 }
