@@ -568,6 +568,11 @@ impl<E: EthSpec, T: SlotClock + 'static> MetadataService<E, T> {
             .map_err(|e| format!("Failed to get cached voting assignments: {:?}", e))?;
 
         let same_slot_head_root = same_slot_head_root(slot, head_event.as_ref());
+        let trigger = if head_event.is_some() {
+            metrics::TRIGGER_HEAD_EVENT
+        } else {
+            metrics::TRIGGER_TIMER
+        };
         let attestation_data = match head_event {
             Some(event) => match self.fetch_attestation_data_from_event(slot, &event).await {
                 Some(data) => data,
@@ -577,6 +582,7 @@ impl<E: EthSpec, T: SlotClock + 'static> MetadataService<E, T> {
         };
 
         let vote = slot_vote_from_attestation_data::<E>(&self.spec, slot, attestation_data);
+        let block_root = vote.block_root();
 
         let voting_context = VotingContext {
             voting_assignments,
@@ -587,7 +593,7 @@ impl<E: EthSpec, T: SlotClock + 'static> MetadataService<E, T> {
 
         self.validator_store.update_voting_context(voting_context);
 
-        trace!(%slot, "Published VotingContext");
+        debug!(%slot, trigger, ?block_root, "Published VotingContext");
         Ok(())
     }
 
